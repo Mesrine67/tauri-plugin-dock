@@ -4,6 +4,10 @@ mod commands;
 mod native;
 mod settings;
 
+/// Experimental geometry and lifecycle core; not a runtime backend selector.
+#[cfg(any(test, feature = "rust-backend-core"))]
+pub mod rust_backend;
+
 use tauri::{
     plugin::{Builder, TauriPlugin},
     Runtime,

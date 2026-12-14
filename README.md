@@ -37,3 +37,7 @@ This plugin is GPL-3.0-or-later.
 The bridge retains an owned Windows thread handle, uses a 250 ms lock-acquisition budget, a two-second startup polling budget and a two-second shutdown wait. Timeout is reported as failure, not proof of teardown. The handle is retained until the worker exits. The bridge never forces termination or performs an unbounded join. Terminal host exit prevents restart; hide never starts a renderer. Monitor changes use bounded owned data and scalar message tokens on the same queue as show/toggle. Only windows on the owned worker thread are controlled; an existing legacy instance is not messaged by in-process startup. Monitor requests acknowledge enqueueing, not completed layout. Native teardown of folder/icon workers, focus, DPI and performance still require real Windows acceptance tests.
 
 Run `./tests/test-native-bridge.ps1` on Windows with MSVC to test a synthetic hidden worker, slow startup, monitor ordering, timed-out stop, restart after normal close and terminal shutdown. The test does not launch the real renderer or access user settings.
+
+## Experimental Rust migration
+
+See [RUST-BACKEND.md](docs/RUST-BACKEND.md). The optional `rust-backend-core` feature exposes tested pure Rust layout and lifecycle modules; it does not switch the active C++ renderer.

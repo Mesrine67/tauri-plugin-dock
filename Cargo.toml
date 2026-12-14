@@ -9,6 +9,9 @@ license = "GPL-3.0-or-later"
 links = "tauri-plugin-dock"
 exclude = ["/guest-js", "/package.json", "/tsconfig.json", "/examples"]
 
+[features]
+rust-backend-core = []
+
 [dependencies]
 tauri = { version = "2", default-features = false }
 serde = { version = "1", features = ["derive"] }
