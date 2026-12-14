@@ -17,6 +17,9 @@ jobs:
         run: cargo check --all-targets
       - name: Verify native linking
         run: cargo test --lib
+      - name: Test bounded native bridge lifecycle
+        shell: pwsh
+        run: ./tests/test-native-bridge.ps1
   typescript:
     runs-on: ubuntu-latest
     steps:

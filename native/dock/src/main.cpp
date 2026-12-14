@@ -12,6 +12,11 @@
 #include <commctrl.h>
 #include <shlobj.h>
 
+#ifdef FXMP_DOCK_INPROCESS_BRIDGE
+bool dock_bridge_should_stop();
+bool dock_bridge_take_monitor(WPARAM token, std::wstring& value);
+#endif
+
 #define IDM_SETTINGS 1001
 #define IDM_EXIT     1002
 
@@ -26,6 +31,17 @@ LRESULT CALLBACK CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     switch (msg)
     {
+#ifdef FXMP_DOCK_INPROCESS_BRIDGE
+    case dk::WM_APP_BRIDGE_MONITOR:
+        if (app && app->integratedMode && app->overlay)
+        {
+            std::wstring value;
+            if (dock_bridge_take_monitor(wParam, value))
+                app->overlay->SetMonitorId(value);
+        }
+        return 0;
+#endif
+
     case WM_COPYDATA:
         if (app && app->overlay)
         {
@@ -174,6 +190,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
     // fire), such a launch just exits quietly instead of popping up settings.
     const bool afterUpdate = lpCmdLine && wcsstr(lpCmdLine, L"--updated") != nullptr;
     const bool fxmpMode = lpCmdLine && wcsstr(lpCmdLine, L"--fxmp-mode") != nullptr;
+#ifdef FXMP_DOCK_INPROCESS_BRIDGE
+    const bool inProcess = fxmpMode && wcsstr(lpCmdLine, L"--fxmp-inprocess") != nullptr;
+#else
+    const bool inProcess = false;
+#endif
     const bool fxmpToggle = lpCmdLine && wcsstr(lpCmdLine, L"--fxmp-toggle") != nullptr;
     const bool fxmpHide = lpCmdLine && wcsstr(lpCmdLine, L"--fxmp-hide") != nullptr;
     const bool fxmpSettings = lpCmdLine && wcsstr(lpCmdLine, L"--fxmp-settings") != nullptr;
@@ -240,7 +261,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
     }
 
     HANDLE singleton = CreateMutexW(nullptr, TRUE, mutexName);
-    if (singleton && GetLastError() == ERROR_ALREADY_EXISTS)
+    const DWORD singletonError = GetLastError();
+    struct CloseSingleton {
+        HANDLE handle;
+        ~CloseSingleton() { if (handle) CloseHandle(handle); }
+    } singletonGuard{singleton};
+    if (inProcess && (!singleton || singletonError == ERROR_ALREADY_EXISTS))
+        return 1; // Never send commands to a legacy or foreign Dock.
+    if (singleton && singletonError == ERROR_ALREADY_EXISTS)
     {
         if (!afterUpdate)
             if (HWND existing = FindWindowW(ctrlClass, nullptr))
@@ -267,7 +295,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
                                 ReleaseMutex(singleton);
                             else
                             {
-                                CloseHandle(singleton);
                                 return 2;
                             }
                         }
@@ -278,7 +305,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
                 else
                     PostMessageW(existing, dk::WM_APP_SHOWSETTINGS, 0, 0);
             }
-        CloseHandle(singleton);
         return 0;
     }
 
@@ -286,10 +312,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
     // process if the native overlay is not already running.
     if (fxmpMode && (fxmpHide || fxmpExit))
     {
-        if (singleton)
-            CloseHandle(singleton);
         return 0;
     }
+
+#ifdef FXMP_DOCK_INPROCESS_BRIDGE
+    if (inProcess && dock_bridge_should_stop())
+        return 0;
+#endif
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -344,6 +373,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
 
     HWND ctrl = CreateWindowExW(WS_EX_TOOLWINDOW, ctrlClass, L"dock", WS_POPUP, 0, 0, 0,
                                 0, nullptr, nullptr, hInst, nullptr);
+    if (!ctrl)
+    {
+        overlay.Shutdown();
+        CoUninitialize();
+        return 1;
+    }
     app.ctrl = ctrl;
     SetWindowLongPtrW(ctrl, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
 
@@ -376,7 +411,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
         PostMessageW(ctrl, dk::WM_APP_TOGGLE, 0, 0);
 
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0))
+#ifdef FXMP_DOCK_INPROCESS_BRIDGE
+    if (inProcess && dock_bridge_should_stop())
+        PostMessageW(ctrl, WM_CLOSE, 0, 0);
+#endif
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
         // Route dialog-style keyboard navigation (Tab, arrows, Esc, default
         // button, mnemonics) to the settings window while it is open.
@@ -393,7 +432,5 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int)
         app.RemoveTray();
     overlay.Shutdown();
     CoUninitialize();
-    if (singleton)
-        CloseHandle(singleton);
     return 0;
 }
