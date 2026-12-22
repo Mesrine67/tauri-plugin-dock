@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Experimental hidden-window worker probe. No show/activate or rendering.
+//! Hidden-window worker probe with dedicated Win32 message pumping.
 use super::window::{OwnedHiddenWindow, StaApartment, WindowMetrics};
 use super::worker::{Worker, WorkerError};
 use std::io;
@@ -22,7 +22,7 @@ struct MetricsRequest {
 }
 
 /// The window and its apartment live on the worker thread, never the host.
-/// A future visible renderer needs a real Win32 message loop before activation.
+/// The native queue is serviced even when no Rust command is queued.
 pub struct HiddenWindowProbe {
     worker: Worker<MetricsRequest>,
 }
@@ -33,7 +33,7 @@ impl HiddenWindowProbe {
         })
     }
     pub fn start(&mut self) -> Result<u64, WorkerError> {
-        self.worker.start(
+        self.worker.start_native(
             |_stop| {
                 let sta = StaApartment::initialize()
                     .map_err(|error| format!("COM STA HRESULT {error:#x}"))?;

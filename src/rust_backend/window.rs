@@ -490,6 +490,104 @@ mod tests {
     }
 
     #[test]
+    fn native_worker_pumps_idle_window_and_stops() {
+        use super::super::worker::Worker;
+        use std::{sync::mpsc, time::Duration};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
+        let duration = Duration::from_secs(3);
+        let mut worker = Worker::<mpsc::SyncSender<bool>>::new(4).unwrap();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let generation = worker
+            .start_native(
+                move |_| {
+                    let sta = StaApartment::initialize().map_err(|error| error.to_string())?;
+                    let window =
+                        OwnedHiddenWindow::create(sta).map_err(|error| error.to_string())?;
+                    // Expose the private fixture handle *only* to this test.
+                    ready_tx
+                        .try_send(window.hwnd as usize)
+                        .map_err(|error| error.to_string())?;
+                    Ok(window)
+                },
+                |window, reply, _| {
+                    let _ = reply.try_send(window.owns_window() && window.metrics().is_ok());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        worker.wait_ready(generation, duration).unwrap();
+        let hwnd = ready_rx.recv_timeout(duration).unwrap() as HWND;
+
+        // A synchronous window message sent from this test thread completes
+        // while the command FIFO is empty. The old Condvar-only worker times
+        // out here because the owner never dispatches that message.
+        let mut result = usize::MAX;
+        assert_ne!(
+            unsafe {
+                SendMessageTimeoutW(hwnd, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 1500, &mut result)
+            },
+            0
+        );
+        assert_eq!(result, 0);
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        worker.try_send(generation, reply_tx).unwrap();
+        assert!(reply_rx.recv_timeout(duration).unwrap());
+        worker.shutdown(true, duration).unwrap();
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+    }
+
+    #[test]
+    fn native_worker_reports_unexpected_quit() {
+        use super::super::worker::{Acknowledgement, Worker, WorkerError};
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        let duration = Duration::from_secs(3);
+        let mut worker = Worker::<()>::new(1).unwrap();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let generation = worker
+            .start_native(
+                move |_| {
+                    let sta = StaApartment::initialize().map_err(|error| error.to_string())?;
+                    let window =
+                        OwnedHiddenWindow::create(sta).map_err(|error| error.to_string())?;
+                    ready_tx
+                        .try_send(unsafe { GetCurrentThreadId() })
+                        .map_err(|error| error.to_string())?;
+                    Ok(window)
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        worker.wait_ready(generation, duration).unwrap();
+        let owner = ready_rx.recv_timeout(duration).unwrap();
+        // This ID was obtained from our private fixture's startup.
+        assert_ne!(unsafe { PostThreadMessageW(owner, WM_QUIT, 0, 0) }, 0);
+        let start = Instant::now();
+        loop {
+            let events = worker.poll();
+            if let Some(result) = events.into_iter().find_map(|event| match event {
+                Acknowledgement::Exited(g, result) if g == generation => Some(result),
+                _ => None,
+            }) {
+                assert!(matches!(result, Err(WorkerError::Handler(e)) if e.contains("WM_QUIT")));
+                break;
+            }
+            assert!(
+                start.elapsed() < duration,
+                "native worker did not report quit"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn actual_hidden_layered_alpha_update_and_resize() {
         use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
         let window = OwnedHiddenWindow::create(StaApartment::initialize().unwrap()).unwrap();

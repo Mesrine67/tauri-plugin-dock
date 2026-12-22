@@ -9,6 +9,87 @@ use std::time::{Duration, Instant};
 
 const MAX_COMMANDS: usize = 256;
 
+#[cfg(all(windows, feature = "rust-native-window"))]
+mod native_wake {
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{CreateEventW, SetEvent},
+        UI::WindowsAndMessaging::{
+            DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG,
+            MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
+        },
+    };
+
+    // An unnamed non-inheritable auto-reset event. Commands remain in the
+    // owned mailbox; this event carries no pointers, tokens or user payload.
+    pub(super) struct Wake(OwnedHandle);
+    impl Wake {
+        pub(super) fn new() -> io::Result<Self> {
+            let raw = unsafe { CreateEventW(null(), 0, 0, null()) };
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: CreateEventW returned a new CloseHandle-compatible handle.
+            Ok(Self(unsafe { OwnedHandle::from_raw_handle(raw) }))
+        }
+
+        pub(super) fn signal(&self) -> io::Result<()> {
+            if unsafe { SetEvent(self.0.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(super) fn wait(&self) -> io::Result<()> {
+            let handle = self.0.as_raw_handle();
+            // The one-second fail-safe also allows stop to be observed if
+            // signaling ever fails. Normally the event/message queue wakes us.
+            let r = unsafe {
+                MsgWaitForMultipleObjectsEx(1, &handle, 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
+            match r {
+                WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(()),
+                x if x == WAIT_OBJECT_0 + 1 => Ok(()),
+                WAIT_FAILED => Err(io::Error::last_os_error()),
+                _ => Err(io::Error::other("unexpected native worker wait result")),
+            }
+        }
+
+        pub(super) fn pump_batch(&self) -> io::Result<()> {
+            // Dedicated owner thread only. Bound the number of dispatched
+            // messages before returning to cancellation and the command FIFO.
+            // COM may also have hidden windows on this STA thread.
+            for _ in 0..32 {
+                let mut message = MSG::default();
+                if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                    break;
+                }
+                if message.message == WM_QUIT {
+                    return Err(io::Error::other("native worker received WM_QUIT"));
+                }
+                if !message.hwnd.is_null() {
+                    // SAFETY: MSG was retrieved from this dedicated thread's
+                    // queue and holds no Rust-owned raw message payload.
+                    unsafe {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+enum WaitMode {
+    Portable,
+    #[cfg(all(windows, feature = "rust-native-window"))]
+    Native(native_wake::Wake),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum WorkerError {
     Lifecycle(&'static str),
@@ -41,6 +122,7 @@ struct Mailbox<C> {
     state: Mutex<SharedState<C>>,
     changed: Condvar,
     capacity: usize,
+    wait_mode: WaitMode,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -54,16 +136,46 @@ impl<C> Mailbox<C> {
         let mut state = lock(&self.state);
         state.stop = true;
         self.changed.notify_all();
+        #[cfg(all(windows, feature = "rust-native-window"))]
+        if let WaitMode::Native(wake) = &self.wait_mode {
+            // If signaling fails, the wait's fail-safe still observes stop.
+            let _ = wake.signal();
+        }
     }
 
-    fn next(&self) -> Option<C> {
+    fn next(&self) -> Result<Option<C>, WorkerError> {
+        #[cfg(all(windows, feature = "rust-native-window"))]
+        if let WaitMode::Native(wake) = &self.wait_mode {
+            loop {
+                if lock(&self.state).stop {
+                    return Ok(None);
+                }
+                // Do not hold the mailbox mutex while running Win32 callbacks.
+                wake.pump_batch()
+                    .map_err(|error| WorkerError::Handler(error.to_string()))?;
+                {
+                    let mut state = lock(&self.state);
+                    if state.stop {
+                        return Ok(None);
+                    }
+                    if let Some(command) = state.commands.pop_front() {
+                        return Ok(Some(command));
+                    }
+                }
+                // An auto-reset event preserves a producer's wake even if
+                // enqueue occurs between the empty check and entering Wait.
+                wake.wait()
+                    .map_err(|error| WorkerError::Handler(error.to_string()))?;
+            }
+        }
+        let _ = &self.wait_mode;
         let mut state = lock(&self.state);
         loop {
             if state.stop {
-                return None;
+                return Ok(None);
             }
             if let Some(command) = state.commands.pop_front() {
-                return Some(command);
+                return Ok(Some(command));
             }
             state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
         }
@@ -135,7 +247,40 @@ impl<C: Send + 'static> Worker<C> {
 
     /// Starts a thread with worker-owned state. An existing generation is not
     /// duplicated. The returned generation is not a readiness acknowledgement.
-    pub fn start<S, I, H>(&mut self, init: I, mut handler: H) -> Result<u64, WorkerError>
+    pub fn start<S, I, H>(&mut self, init: I, handler: H) -> Result<u64, WorkerError>
+    where
+        S: 'static,
+        I: FnOnce(&StopToken<C>) -> Result<S, String> + Send + 'static,
+        H: FnMut(&mut S, C, &StopToken<C>) -> Result<(), String> + Send + 'static,
+    {
+        self.start_inner(init, handler, WaitMode::Portable)
+    }
+
+    /// Start a dedicated Win32 window/COM owner with an integrated message
+    /// queue wait. Never call this for the Tauri host thread.
+    #[cfg(all(windows, feature = "rust-native-window"))]
+    pub fn start_native<S, I, H>(&mut self, init: I, handler: H) -> Result<u64, WorkerError>
+    where
+        S: 'static,
+        I: FnOnce(&StopToken<C>) -> Result<S, String> + Send + 'static,
+        H: FnMut(&mut S, C, &StopToken<C>) -> Result<(), String> + Send + 'static,
+    {
+        // Keep idempotent starts cheap and avoid allocating an event for a
+        // generation that is already running or starting.
+        if let Phase::Starting(g) | Phase::Running(g) = self.phase() {
+            return Ok(g);
+        }
+        let wake =
+            native_wake::Wake::new().map_err(|error| WorkerError::Startup(error.to_string()))?;
+        self.start_inner(init, handler, WaitMode::Native(wake))
+    }
+
+    fn start_inner<S, I, H>(
+        &mut self,
+        init: I,
+        mut handler: H,
+        wait_mode: WaitMode,
+    ) -> Result<u64, WorkerError>
     where
         S: 'static,
         I: FnOnce(&StopToken<C>) -> Result<S, String> + Send + 'static,
@@ -158,6 +303,7 @@ impl<C: Send + 'static> Worker<C> {
             }),
             changed: Condvar::new(),
             capacity: self.capacity,
+            wait_mode,
         });
         let shared = Arc::clone(&mailbox);
         let join = match thread::Builder::new()
@@ -179,7 +325,7 @@ impl<C: Send + 'static> Worker<C> {
                         state.ready = true;
                         shared.changed.notify_all();
                     }
-                    while let Some(command) = shared.next() {
+                    while let Some(command) = shared.next()? {
                         handler(&mut worker_state, command, &token)
                             .map_err(WorkerError::Handler)?;
                     }
@@ -234,6 +380,13 @@ impl<C: Send + 'static> Worker<C> {
         }
         if state.commands.len() == worker.mailbox.capacity {
             return Err(WorkerError::QueueFull);
+        }
+        #[cfg(all(windows, feature = "rust-native-window"))]
+        if let WaitMode::Native(wake) = &worker.mailbox.wait_mode {
+            // Signal under the same lock as insertion. Failure leaves the
+            // command unaccepted, and a woken consumer cannot observe a gap.
+            wake.signal()
+                .map_err(|error| WorkerError::Handler(error.to_string()))?;
         }
         state.commands.push_back(command);
         worker.mailbox.changed.notify_one();
