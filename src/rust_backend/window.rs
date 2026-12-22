@@ -94,19 +94,19 @@ pub struct WindowMetrics {
 static NEXT_CLASS: AtomicU64 = AtomicU64::new(1);
 
 /// One unshown, non-activating top-level window and its private registered class.
-/// Its HWND is never exposed. The lifetime ensures the STA outlives the window;
+/// Its HWND is never exposed. The owned STA guard outlives window teardown;
 /// the thread-local marker prevents moving/sharing ownership across threads.
-pub struct OwnedHiddenWindow<'sta> {
+pub struct OwnedHiddenWindow {
     hwnd: HWND,
     instance: HINSTANCE,
     class_name: Vec<u16>,
     owner_thread: u32,
-    _apartment: PhantomData<&'sta StaApartment>,
+    _apartment: StaApartment,
     _thread_local: PhantomData<Rc<()>>,
 }
 
-impl<'sta> OwnedHiddenWindow<'sta> {
-    pub fn create(apartment: &'sta StaApartment) -> io::Result<Self> {
+impl OwnedHiddenWindow {
+    pub fn create(apartment: StaApartment) -> io::Result<Self> {
         let owner_thread = unsafe { GetCurrentThreadId() };
         debug_assert_eq!(apartment.owner_thread, owner_thread);
 
@@ -141,7 +141,7 @@ impl<'sta> OwnedHiddenWindow<'sta> {
             instance,
             class_name,
             owner_thread,
-            _apartment: PhantomData,
+            _apartment: apartment,
             _thread_local: PhantomData,
         };
         // SAFETY: only our registered class is instantiated, without parent,
@@ -222,7 +222,7 @@ impl<'sta> OwnedHiddenWindow<'sta> {
     }
 }
 
-impl Drop for OwnedHiddenWindow<'_> {
+impl Drop for OwnedHiddenWindow {
     fn drop(&mut self) {
         // In safe Rust destruction runs only on the creating thread; if the
         // HWND no longer identifies our private class we never act on it.
@@ -289,10 +289,9 @@ mod tests {
 
     #[test]
     fn hidden_windows_query_metrics_and_release_own_class() {
-        let sta = StaApartment::initialize().unwrap();
         let before = unsafe { GetForegroundWindow() };
-        let first = OwnedHiddenWindow::create(&sta).unwrap();
-        let second = OwnedHiddenWindow::create(&sta).unwrap();
+        let first = OwnedHiddenWindow::create(StaApartment::initialize().unwrap()).unwrap();
+        let second = OwnedHiddenWindow::create(StaApartment::initialize().unwrap()).unwrap();
         // Windows exist with distinct private classes and are never visible.
         assert_ne!(first.class_name, second.class_name);
         assert_eq!(unsafe { IsWindowVisible(first.hwnd) }, 0);
