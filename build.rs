@@ -1,5 +1,13 @@
 const COMMANDS: &[&str] = &[
-    "show", "hide", "toggle", "close", "open_settings", "set_monitor", "get_status"
+    "show",
+    "hide",
+    "toggle",
+    "close",
+    "open_settings",
+    "set_monitor",
+    "get_status",
+    "get_settings",
+    "set_settings",
 ];
 
 fn main() {
@@ -8,9 +16,11 @@ fn main() {
     #[cfg(target_os = "windows")]
     {
         let mut build = cc::Build::new();
-        build.cpp(true)
+        build
+            .cpp(true)
             .include("native/dock/src")
             .std("c++17")
+            .define("FXMP_DOCK_INPROCESS_BRIDGE", None)
             .define("UNICODE", None)
             .define("_UNICODE", None)
             .define("WIN32_LEAN_AND_MEAN", None)
@@ -20,9 +30,15 @@ fn main() {
             .flag_if_supported("/utf-8");
 
         for name in [
-            "main.cpp", "App.cpp", "FolderModel.cpp", "FolderWatcher.cpp",
-            "KeyboardHook.cpp", "OverlayWindow.cpp", "Settings.cpp",
-            "SettingsWindow.cpp", "UpdateChecker.cpp",
+            "main.cpp",
+            "App.cpp",
+            "FolderModel.cpp",
+            "FolderWatcher.cpp",
+            "KeyboardHook.cpp",
+            "OverlayWindow.cpp",
+            "Settings.cpp",
+            "SettingsWindow.cpp",
+            "UpdateChecker.cpp",
         ] {
             build.file(format!("native/dock/src/{name}"));
         }
@@ -30,9 +46,20 @@ fn main() {
         build.compile("fxmp_dock_native");
 
         for name in [
-            "d2d1", "dwrite", "windowscodecs", "shell32", "shlwapi", "ole32",
-            "user32", "gdi32", "dwmapi", "uxtheme", "comctl32", "shcore",
-            "winhttp", "bcrypt",
+            "d2d1",
+            "dwrite",
+            "windowscodecs",
+            "shell32",
+            "shlwapi",
+            "ole32",
+            "user32",
+            "gdi32",
+            "dwmapi",
+            "uxtheme",
+            "comctl32",
+            "shcore",
+            "winhttp",
+            "bcrypt",
         ] {
             println!("cargo:rustc-link-lib={name}");
         }

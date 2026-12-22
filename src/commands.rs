@@ -1,3 +1,4 @@
+use crate::settings::DockSettings;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -14,40 +15,115 @@ fn unavailable() -> Result<(), String> {
 
 #[tauri::command]
 pub fn show() -> Result<(), String> {
-    #[cfg(windows)] { return crate::native::show(); }
-    #[cfg(not(windows))] { unavailable() }
+    #[cfg(windows)]
+    {
+        return crate::native::show();
+    }
+    #[cfg(not(windows))]
+    {
+        unavailable()
+    }
 }
 #[tauri::command]
 pub fn hide() -> Result<(), String> {
-    #[cfg(windows)] { return crate::native::hide(); }
-    #[cfg(not(windows))] { unavailable() }
+    #[cfg(windows)]
+    {
+        return crate::native::hide();
+    }
+    #[cfg(not(windows))]
+    {
+        unavailable()
+    }
 }
 #[tauri::command]
 pub fn toggle() -> Result<(), String> {
-    #[cfg(windows)] { return crate::native::toggle(); }
-    #[cfg(not(windows))] { unavailable() }
+    #[cfg(windows)]
+    {
+        return crate::native::toggle();
+    }
+    #[cfg(not(windows))]
+    {
+        unavailable()
+    }
 }
 #[tauri::command]
 pub fn close() -> Result<(), String> {
-    #[cfg(windows)] { return crate::native::close(); }
-    #[cfg(not(windows))] { unavailable() }
+    #[cfg(windows)]
+    {
+        return crate::native::close();
+    }
+    #[cfg(not(windows))]
+    {
+        unavailable()
+    }
 }
 #[tauri::command]
 pub fn open_settings() -> Result<(), String> {
-    #[cfg(windows)] { return crate::native::open_settings(); }
-    #[cfg(not(windows))] { unavailable() }
+    #[cfg(windows)]
+    {
+        return crate::native::open_settings();
+    }
+    #[cfg(not(windows))]
+    {
+        unavailable()
+    }
 }
 #[tauri::command]
-pub fn set_monitor(monitor_id: String) -> Result<(), String> {
-    #[cfg(windows)] { return crate::native::set_monitor(&monitor_id); }
-    #[cfg(not(windows))] { let _ = monitor_id; unavailable() }
+pub async fn set_monitor(monitor_id: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            crate::native::set_monitor(&monitor_id)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor_id;
+        unavailable()
+    }
 }
+#[tauri::command]
+pub fn get_settings() -> Result<DockSettings, String> {
+    #[cfg(windows)]
+    {
+        return crate::settings::load();
+    }
+    #[cfg(not(windows))]
+    {
+        unavailable()?;
+        unreachable!()
+    }
+}
+
+#[tauri::command]
+pub async fn set_settings(settings: DockSettings) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(move || crate::settings::save(settings))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = settings;
+        unavailable()
+    }
+}
+
 #[tauri::command]
 pub fn get_status() -> DockStatus {
     DockStatus {
         visible: {
-            #[cfg(windows)] { crate::native::is_visible() }
-            #[cfg(not(windows))] { false }
+            #[cfg(windows)]
+            {
+                crate::native::is_visible()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
         },
         supported: cfg!(windows),
     }
