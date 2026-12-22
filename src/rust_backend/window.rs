@@ -8,8 +8,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::{
-    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
+        MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST,
+    },
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         LibraryLoader::GetModuleHandleW,
@@ -19,8 +24,9 @@ use windows_sys::Win32::{
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW,
-            GetWindowThreadProcessId, RegisterClassW, UnregisterClassW, WM_CLOSE, WNDCLASSW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            GetWindowThreadProcessId, IsWindowVisible, RegisterClassW, UnregisterClassW,
+            UpdateLayeredWindow, ULW_ALPHA, WM_CLOSE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -149,7 +155,7 @@ impl OwnedHiddenWindow {
         // performs no application calls and has no Rust state to dereference.
         window.hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 window.class_name.as_ptr(),
                 null(),
                 WS_POPUP,
@@ -190,6 +196,67 @@ impl OwnedHiddenWindow {
         length > 0 && name[..length as usize] == self.class_name[..self.class_name.len() - 1]
     }
 
+    /// Borrow the thread-affine COM apartment for rendering on this owner.
+    pub fn apartment(&self) -> &StaApartment {
+        &self._apartment
+    }
+
+    /// Update the private hidden layered window's pixel surface and size.
+    /// The caller supplies contiguous top-down premultiplied BGRA, not a GDI
+    /// handle. This never shows, repositions or activates the window.
+    pub fn present_hidden_bgra(&self, width: u32, height: u32, pixels: &[u8]) -> io::Result<()> {
+        if !self.owns_window() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "owned window no longer exists",
+            ));
+        }
+        // This experimental bridge is explicitly hidden-only.
+        if unsafe { IsWindowVisible(self.hwnd) } != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "experimental window is not hidden",
+            ));
+        }
+        let size = checked_bgra_size(width, height, pixels)?;
+        let dib = OwnedDib::create(size, pixels)?;
+        // Reconfirm identity and hidden state immediately before presentation.
+        if !self.owns_window() || unsafe { IsWindowVisible(self.hwnd) } != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "hidden window ownership changed",
+            ));
+        }
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: hwnd belongs to this creator thread and private class.
+        // Our DIB has exactly the checked source extent and stays selected in
+        // the memory DC for this call. NULL destination DC selects default
+        // palette; NULL destination position preserves the current position.
+        // ULW_ALPHA updates alpha/size only; no visibility or activation API.
+        if unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                null_mut(),
+                null(),
+                &size,
+                dib.dc,
+                &src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
     /// Queries metrics only on the owned hidden window, with no side effects.
     pub fn metrics(&self) -> io::Result<WindowMetrics> {
         if !self.owns_window() {
@@ -222,6 +289,106 @@ impl OwnedHiddenWindow {
     }
 }
 
+const MAX_SURFACE_EDGE: u32 = 4096;
+
+fn checked_bgra_size(width: u32, height: u32, pixels: &[u8]) -> io::Result<SIZE> {
+    if width == 0 || height == 0 || width > MAX_SURFACE_EDGE || height > MAX_SURFACE_EDGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid layered surface size",
+        ));
+    }
+    // Limits ensure row size and total size fit u32 and the widest bitmap is
+    // naturally DWORD-aligned at 32 bits per pixel.
+    let bytes = (width * height * 4) as usize;
+    if pixels.len() != bytes
+        || pixels
+            .chunks_exact(4)
+            .any(|p| p[0..3].iter().any(|c| *c > p[3]))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid premultiplied BGRA surface",
+        ));
+    }
+    Ok(SIZE {
+        cx: width as i32,
+        cy: height as i32,
+    })
+}
+
+/// Private memory DC, DIB and the previous selected object. Every failed
+/// initialization stage and normal return releases exactly the owned resources.
+struct OwnedDib {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+}
+
+impl OwnedDib {
+    fn create(size: SIZE, pixels: &[u8]) -> io::Result<Self> {
+        // Only called with bounded positive dimensions and an exact buffer.
+        debug_assert_eq!(pixels.len(), (size.cx as usize) * (size.cy as usize) * 4);
+        // SAFETY: null creates a compatible memory DC with no external HWND
+        // or readback. The guard owns this DC, even when later setup fails.
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        if dc.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut dib = Self {
+            dc,
+            bitmap: null_mut(),
+            previous: null_mut(),
+        };
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.cx,
+                biHeight: -size.cy, // top-down; no vertical flip
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: pixels.len() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        // SAFETY: valid initialized 32-bit BI_RGB info, exact bounded size,
+        // driver-allocated memory (no section), and writable bits output.
+        dib.bitmap =
+            unsafe { CreateDIBSection(dib.dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+        if dib.bitmap.is_null() || bits.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: bits points to the exact DIB storage and cannot overlap
+        // caller-owned Rust bytes. The entire image is initialized once here.
+        unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len()) };
+        let previous = unsafe { SelectObject(dib.dc, dib.bitmap) };
+        if previous.is_null() || previous == (-1isize as HGDIOBJ) {
+            return Err(io::Error::last_os_error());
+        }
+        dib.previous = previous;
+        Ok(dib)
+    }
+}
+
+impl Drop for OwnedDib {
+    fn drop(&mut self) {
+        // SAFETY: restore the DC's previous (non-owned) object first; release
+        // the DC before the DIB so even a failed restore cannot leave the
+        // private DIB selected in a live DC. Never delete the previous object.
+        unsafe {
+            if !self.previous.is_null() {
+                SelectObject(self.dc, self.previous);
+            }
+            DeleteDC(self.dc);
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+        }
+    }
+}
 impl Drop for OwnedHiddenWindow {
     fn drop(&mut self) {
         // In safe Rust destruction runs only on the creating thread; if the
@@ -320,5 +487,73 @@ mod tests {
         );
         assert!(second.owns_window());
         assert!(second.metrics().is_ok());
+    }
+
+    #[test]
+    fn actual_hidden_layered_alpha_update_and_resize() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let window = OwnedHiddenWindow::create(StaApartment::initialize().unwrap()).unwrap();
+        let other = OwnedHiddenWindow::create(StaApartment::initialize().unwrap()).unwrap();
+        let mut before = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(other.hwnd, &mut before) }, 0);
+        let mut pixels = vec![0u8; 31 * 17 * 4];
+        for p in pixels.chunks_exact_mut(4) {
+            p.copy_from_slice(&[0, 64, 100, 128]);
+        }
+        // Real UpdateLayeredWindow on our hidden fixture, with nonzero alpha.
+        window.present_hidden_bgra(31, 17, &pixels).unwrap();
+        assert!(window.owns_window());
+        assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
+        assert_ne!(unsafe { GetForegroundWindow() }, window.hwnd);
+        let mut rect = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(window.hwnd, &mut rect) }, 0);
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (31, 17));
+        // Repeated resize exercises restoration/destruction of the previous
+        // private DIB/DC while the window continues to own the copied surface.
+        for _ in 0..8 {
+            window.present_hidden_bgra(9, 7, &[0u8; 9 * 7 * 4]).unwrap();
+        }
+        assert_ne!(unsafe { GetWindowRect(window.hwnd, &mut rect) }, 0);
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (9, 7));
+        assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
+        let mut after = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(other.hwnd, &mut after) }, 0);
+        assert_eq!(
+            (before.left, before.top, before.right, before.bottom),
+            (after.left, after.top, after.right, after.bottom)
+        );
+        assert!(other.owns_window());
+    }
+
+    #[test]
+    fn rejects_invalid_layered_surface_before_resize() {
+        let window = OwnedHiddenWindow::create(StaApartment::initialize().unwrap()).unwrap();
+        assert_eq!(
+            window.present_hidden_bgra(0, 1, &[]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            window
+                .present_hidden_bgra(u32::MAX, 1, &[])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            window
+                .present_hidden_bgra(2, 2, &[0; 15])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            window
+                .present_hidden_bgra(1, 1, &[255, 0, 0, 1])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(window.owns_window());
+        assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
     }
 }
