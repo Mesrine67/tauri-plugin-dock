@@ -146,12 +146,23 @@ impl FolderModel {
     /// even if enumeration fails. A failed refresh never presents a partial
     /// snapshot or silently treats an unreadable folder as an empty one.
     pub fn refresh(&mut self, folder: &Path) -> io::Result<()> {
+        self.refresh_with_cancel(folder, || false)
+    }
+
+    /// Check cooperative stop between filesystem operations. A blocking
+    /// filesystem system call (for example a remote share) is not preempted.
+    /// Cancellation invalidates the old generation and exposes no partial data.
+    pub fn refresh_with_cancel(
+        &mut self,
+        folder: &Path,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> io::Result<()> {
         self.generation = self
             .generation
             .checked_add(1)
             .ok_or_else(|| io::Error::other("folder generation exhausted"))?;
         self.folder = Some(folder.to_owned());
-        let next = match scan(folder) {
+        let next = match scan_with_cancel(folder, &mut cancelled) {
             Ok(next) => next,
             Err(error) => {
                 self.entries.clear();
@@ -238,7 +249,26 @@ fn root_is_link(metadata: &fs::Metadata) -> bool {
 /// contains millions of entries. The scan does not recurse into child paths.
 /// This is not a filesystem sandbox: concurrent renames and reparse points
 /// in ancestors of the explicit root remain possible.
+#[cfg(test)]
 fn scan(folder: &Path) -> io::Result<Vec<FolderEntry>> {
+    scan_with_cancel(folder, &mut || false)
+}
+
+fn scan_with_cancel(
+    folder: &Path,
+    cancelled: &mut impl FnMut() -> bool,
+) -> io::Result<Vec<FolderEntry>> {
+    let check = |cancelled: &mut dyn FnMut() -> bool| {
+        if cancelled() {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "folder scan cancelled",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check(cancelled)?;
     if folder.as_os_str().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -254,6 +284,7 @@ fn scan(folder: &Path) -> io::Result<Vec<FolderEntry>> {
     }
     let mut entries = Vec::with_capacity(MAX_ITEMS);
     for entry in fs::read_dir(folder)? {
+        check(cancelled)?;
         let entry = entry?;
         // DirEntry::metadata does not follow symlinks.
         let metadata = entry.metadata()?;
@@ -278,6 +309,7 @@ fn scan(folder: &Path) -> io::Result<Vec<FolderEntry>> {
             entries.insert(index, candidate);
         }
     }
+    check(cancelled)?;
     Ok(entries)
 }
 
@@ -375,6 +407,29 @@ mod tests {
         IconPixels::new(1, 1, vec![value, value, value, 255]).unwrap()
     }
 
+    #[test]
+    fn cancelled_refresh_discards_partial_snapshot_and_old_icon_work() {
+        let fixture = Fixture::new();
+        for n in 0..8 {
+            fixture.file(&format!("item{n}.txt"));
+        }
+        let mut model = FolderModel::default();
+        model.refresh(&fixture.0).unwrap();
+        let stale = model.icon_request();
+        let count = stale.entries().len();
+        let mut calls = 0;
+        let err = model
+            .refresh_with_cancel(&fixture.0, || {
+                calls += 1;
+                calls > 3
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(model.entries().is_empty());
+        assert!(!model.apply_icons(stale.finish((0..count).map(|_| None).collect()).unwrap()));
+        model.refresh(&fixture.0).unwrap();
+        assert_eq!(model.entries().len(), 8);
+    }
     #[test]
     fn folders_first_natural_order_and_no_recursion() {
         let fixture = Fixture::new();

@@ -7,6 +7,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+const MAX_COMMANDS: usize = 256;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum WorkerError {
     Lifecycle(&'static str),
@@ -117,7 +119,7 @@ pub struct Worker<C> {
 
 impl<C: Send + 'static> Worker<C> {
     pub fn new(capacity: usize) -> Result<Self, WorkerError> {
-        if capacity == 0 {
+        if !(1..=MAX_COMMANDS).contains(&capacity) {
             return Err(WorkerError::InvalidCapacity);
         }
         Ok(Self {
@@ -350,6 +352,19 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(3);
     const SHORT: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn rejects_unbounded_capacity() {
+        assert!(matches!(
+            Worker::<u8>::new(0),
+            Err(WorkerError::InvalidCapacity)
+        ));
+        assert!(matches!(
+            Worker::<u8>::new(usize::MAX),
+            Err(WorkerError::InvalidCapacity)
+        ));
+        assert!(Worker::<u8>::new(MAX_COMMANDS).is_ok());
+    }
 
     fn simple() -> Worker<u8> {
         Worker::new(1).unwrap()

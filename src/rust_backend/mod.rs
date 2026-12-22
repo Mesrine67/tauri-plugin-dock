@@ -1,10 +1,16 @@
 //! Experimental pure-Rust Dock core. Not wired to the active renderer yet.
+#[cfg(all(windows, feature = "rust-native-d2d"))]
+pub mod d2d;
 pub mod folder;
+#[cfg(all(windows, feature = "rust-native-window"))]
+pub mod folder_worker;
 pub mod layout;
 pub mod lifecycle;
 #[cfg(all(windows, feature = "rust-native-window"))]
 pub mod native_probe;
 pub mod paint;
+#[cfg(all(windows, feature = "rust-native-window"))]
+pub mod watcher;
 #[cfg(all(windows, feature = "rust-native-window"))]
 pub mod window;
 pub mod worker;
