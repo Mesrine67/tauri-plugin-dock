@@ -74,6 +74,7 @@ pub struct Cell<'a> {
 #[derive(Debug)]
 pub struct Frame<'a> {
     pub layout: Layout,
+    pub dpi: u32,
     pub body: DipRect,
     pub border: DipRect,
     pub body_corner: f32,
@@ -229,6 +230,7 @@ pub fn frame<'a>(
         .collect();
     Ok(Frame {
         layout,
+        dpi: input.dpi,
         body,
         border,
         body_corner,

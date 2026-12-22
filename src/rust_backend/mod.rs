@@ -9,6 +9,10 @@ pub mod lifecycle;
 #[cfg(all(windows, feature = "rust-native-window"))]
 pub mod native_probe;
 pub mod paint;
+#[cfg(all(windows, feature = "rust-native-d2d"))]
+pub mod render_probe;
+#[cfg(all(windows, feature = "rust-native-d2d"))]
+pub mod shell_icon;
 #[cfg(all(windows, feature = "rust-native-window"))]
 pub mod watcher;
 #[cfg(all(windows, feature = "rust-native-window"))]
