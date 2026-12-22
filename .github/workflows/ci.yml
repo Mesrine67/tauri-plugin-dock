@@ -15,10 +15,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check plugin crate (MSVC + C++ native engine)
         run: cargo check --all-targets
-      - name: Check experimental Rust core with plugin
-        run: cargo check --all-targets --features rust-backend-core
+      - name: Check experimental Rust native renderer with plugin
+        run: cargo check --all-targets --features rust-native-d2d
       - name: Verify native linking
         run: cargo test --lib
+      - name: Test experimental Rust backend (native Windows fixtures)
+        run: cargo test --lib --features rust-native-d2d -- --test-threads=1
       - name: Test bounded native bridge lifecycle
         shell: pwsh
         run: ./tests/test-native-bridge.ps1

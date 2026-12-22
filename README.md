@@ -1,4 +1,4 @@
-﻿# tauri-plugin-dock
+# tauri-plugin-dock
 
 Windows-native Dock component for Tauri 2, built as a Rust plugin with an embedded Win32/Direct2D renderer and TypeScript bindings.
 
@@ -40,4 +40,4 @@ Run `./tests/test-native-bridge.ps1` on Windows with MSVC to test a synthetic hi
 
 ## Experimental Rust migration
 
-See [RUST-BACKEND.md](docs/RUST-BACKEND.md). The optional `rust-backend-core` feature exposes tested pure Rust layout and lifecycle modules; it does not switch the active C++ renderer.
+See [RUST-BACKEND.md](docs/RUST-BACKEND.md). The experimental features expose pure Rust layout/lifecycle, bounded workers, native Windows folder/Shell and hidden-window probes, and a Direct2D/DirectWrite/WIC renderer. They do not switch the active C++ renderer. Enable `rust-native-d2d` for the integrated native tests.

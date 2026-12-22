@@ -89,7 +89,6 @@ pub fn render_frame(
     )
 }
 
-#[derive(Debug)]
 pub struct PreparedSnapshot {
     folder_name: String,
     names: Vec<String>,
@@ -300,7 +299,12 @@ mod tests {
         .join()
         .unwrap();
         let sta = StaApartment::initialize().unwrap();
-        let raster = render_prepared(&sta, &prepared, input(2), appearance(), None).unwrap();
+        let window = super::super::window::OwnedHiddenWindow::create(sta).unwrap();
+        let raster =
+            render_prepared(window.apartment(), &prepared, input(2), appearance(), None).unwrap();
+        window
+            .present_hidden_bgra(raster.width, raster.height, &raster.pixels)
+            .unwrap();
         assert!(raster.pixels.chunks_exact(4).any(|p| p[3] == 255));
     }
 }

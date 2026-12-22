@@ -1,4 +1,4 @@
-﻿# Migration of FXMP OS Dock into a Tauri 2 plugin
+# Migration of FXMP OS Dock into a Tauri 2 plugin
 
 ## Current behavior
 
@@ -29,4 +29,4 @@ The new plugin must be tested as an in-process replacement before removing the o
 
 ## Git branch tracking
 
-FXMP OS release/v0.0.44-tray-polish diverges (ahead 3, behind 15). release/v0.0.48 diverges (ahead 2, behind 11) and contains generated CMake artifacts. Do not merge either wholesale into main. Security issue #7 (vulnerable Linux GLib) is independent and remains open.
+FXMP OS release/v0.0.44-tray-polish diverges (ahead 3, behind 15). release/v0.0.48 diverges (ahead 2, behind 11) and contains generated CMake artifacts. Do not merge either wholesale into main.
