@@ -18,9 +18,9 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
-        Arc,
+        Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const NATIVE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -76,10 +76,49 @@ pub struct RefreshReceipt {
     pub items: usize,
     pub scroll_row: usize,
     pub rendered: bool,
-    /// Diagnostic only, never a path or execution authorization.
-    pub click: Option<(u64, usize)>,
+    /// An opaque, short-lived one-use item selection. It cannot launch files.
+    pub click: Option<ClickIntent>,
 }
 
+/// Opaque evidence from a paired input event, scoped to native frame and monitor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClickIntent {
+    ticket: MonitorTicket,
+    frame: u64,
+    index: usize,
+    sequence: u64,
+}
+#[derive(Debug, Eq, PartialEq)]
+pub struct ValidatedSelection {
+    pub name: std::ffi::OsString,
+    pub is_folder: bool,
+}
+#[derive(Default)]
+struct SelectionGate {
+    sequence: u64,
+    pending: Option<(ClickIntent, Instant)>,
+}
+impl SelectionGate {
+    fn issue(&mut self, ticket: MonitorTicket, frame: u64, index: usize) -> Option<ClickIntent> {
+        self.sequence = self.sequence.checked_add(1)?;
+        let intent = ClickIntent {
+            ticket,
+            frame,
+            index,
+            sequence: self.sequence,
+        };
+        self.pending = Some((intent, Instant::now()));
+        Some(intent)
+    }
+    fn clear(&mut self) {
+        self.pending = None;
+    }
+    fn consume(&mut self, intent: ClickIntent) -> bool {
+        self.pending.take().is_some_and(|(issued, instant)| {
+            issued == intent && instant.elapsed() <= Duration::from_secs(1)
+        })
+    }
+}
 struct SessionLease;
 impl SessionLease {
     fn acquire() -> Result<Self, WorkerError> {
@@ -106,6 +145,7 @@ struct Session {
     snapshot: Option<Arc<PreparedSnapshot>>,
     scroll: usize,
     hover: Option<usize>,
+    selection: SelectionGate,
     _lease: SessionLease,
 }
 impl Session {
@@ -129,11 +169,13 @@ impl Session {
             snapshot: None,
             scroll: 0,
             hover: None,
+            selection: SelectionGate::default(),
             _lease: lease,
         })
     }
 
     fn fail_closed(&mut self) {
+        self.selection.clear();
         let _ = self
             .probe
             .set_visible(self.generation, false, NATIVE_TIMEOUT);
@@ -161,13 +203,17 @@ impl Session {
         check()?;
         let g = self.generation;
         let mut state = self.probe.state(g, NATIVE_TIMEOUT)?;
+        if !config.visible {
+            self.selection.clear();
+        }
         if !config.visible && state.visible {
             state = self.probe.set_visible(g, false, NATIVE_TIMEOUT)?;
         }
-        let folder_changed = self
-            .config
-            .as_ref()
-            .is_none_or(|old| old.folder != config.folder);
+        let folder_changed = self.watcher.is_none()
+            || self
+                .config
+                .as_ref()
+                .is_none_or(|old| old.folder != config.folder);
         let point_changed = self
             .config
             .as_ref()
@@ -195,6 +241,7 @@ impl Session {
         let display_changed =
             point_changed || self.target != Some(state.monitor) || !state.surface_ready;
         if display_changed || changed || styling_changed {
+            self.selection.clear();
             // Invalidate pending input before changing the underlying item order or placement.
             let prepared = self
                 .probe
@@ -246,16 +293,22 @@ impl Session {
         let mut click = None;
         if !redraw && state.visible {
             if let Some(receipt) = self.probe.poll_input(g, NATIVE_TIMEOUT)? {
+                if receipt.interacted {
+                    self.selection.clear();
+                }
                 if receipt.redraw {
                     self.scroll = receipt.scroll_row;
                     self.hover = receipt.hover;
                     redraw = true;
                 } else if !receipt.overflowed {
-                    click = receipt.clicked.map(|index| (receipt.frame, index));
+                    click = receipt
+                        .clicked
+                        .and_then(|index| self.selection.issue(monitor, receipt.frame, index));
                 }
             }
         }
         if redraw {
+            self.selection.clear();
             input.scroll_row = self.scroll;
             let layout = compute(input).map_err(RefreshError::InvalidLayout)?;
             self.scroll = layout.scroll_row;
@@ -300,6 +353,70 @@ impl Session {
             click,
         })
     }
+
+    fn validate_selection(
+        &mut self,
+        intent: ClickIntent,
+    ) -> Result<Option<ValidatedSelection>, RefreshError> {
+        if !self.selection.consume(intent) {
+            return Ok(None);
+        }
+        if !self.config.as_ref().is_some_and(|config| config.visible)
+            || self.target != Some(intent.ticket)
+        {
+            return Ok(None);
+        }
+        let Some(watcher) = self.watcher.as_mut() else {
+            return Ok(None);
+        };
+        if watcher.wait(Duration::ZERO)? != WatchEvent::Timeout {
+            // Revoke the current display but retain desired config for the next timer tick.
+            let desired = self.config.clone();
+            self.fail_closed();
+            self.config = desired;
+            return Ok(None);
+        }
+        if !self.probe.matches_input_frame(
+            self.generation,
+            intent.frame,
+            intent.index,
+            NATIVE_TIMEOUT,
+        )? {
+            return Ok(None);
+        }
+        let Some(entry) = self.model.entries().get(intent.index) else {
+            return Ok(None);
+        };
+        // A caller never supplies a path. Even the validated selection exposes
+        // only a display-side basename/type; executing it needs a separate design.
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || metadata.is_dir() != entry.is_folder()
+        {
+            return Ok(None);
+        }
+        if !self.probe.matches_input_frame(
+            self.generation,
+            intent.frame,
+            intent.index,
+            NATIVE_TIMEOUT,
+        )? {
+            return Ok(None);
+        }
+        let selection = ValidatedSelection {
+            name: entry.name().to_owned(),
+            is_folder: entry.is_folder(),
+        };
+        if self.watcher.as_mut().unwrap().wait(Duration::ZERO)? != WatchEvent::Timeout {
+            let desired = self.config.clone();
+            self.fail_closed();
+            self.config = desired;
+            return Ok(None);
+        }
+        Ok(Some(selection))
+    }
 }
 
 // This runs only on the background owner, not the host. A timed-out inner
@@ -316,15 +433,17 @@ impl Drop for Session {
     }
 }
 
-/// One in-flight tick; dropping the receipt requests cooperative cancellation. Only a host-owned
-/// timer should request further ticks, never queued snapshots or UI callbacks.
-pub struct PendingRefresh {
-    reply: Receiver<Result<RefreshReceipt, RefreshError>>,
+/// One explicit in-flight command; dropping the receipt requests cooperative cancellation.
+/// Manual or automatic idle ticks never queue snapshots or call the UI.
+pub type PendingRefresh = Pending<RefreshReceipt>;
+pub type PendingSelection = Pending<Option<ValidatedSelection>>;
+pub struct Pending<T> {
+    reply: Receiver<Result<T, RefreshError>>,
     cancelled: Arc<AtomicBool>,
     finished: bool,
 }
-impl PendingRefresh {
-    pub fn try_result(&mut self) -> Option<Result<RefreshReceipt, RefreshError>> {
+impl<T> Pending<T> {
+    pub fn try_result(&mut self) -> Option<Result<T, RefreshError>> {
         if self.finished {
             return None;
         }
@@ -337,7 +456,7 @@ impl PendingRefresh {
         Some(result)
     }
 }
-impl Drop for PendingRefresh {
+impl<T> Drop for Pending<T> {
     fn drop(&mut self) {
         if !self.finished {
             self.cancelled.store(true, Ordering::Release);
@@ -345,11 +464,20 @@ impl Drop for PendingRefresh {
     }
 }
 
-struct Request {
-    config: RefreshConfig,
-    reply: mpsc::SyncSender<Result<RefreshReceipt, RefreshError>>,
-    cancelled: Arc<AtomicBool>,
-    _permit: Permit,
+enum Request {
+    Refresh {
+        config: RefreshConfig,
+        reply: mpsc::SyncSender<Result<RefreshReceipt, RefreshError>>,
+        cancelled: Arc<AtomicBool>,
+        _permit: Permit,
+    },
+    Validate {
+        intent: ClickIntent,
+        reply: mpsc::SyncSender<Result<Option<ValidatedSelection>, RefreshError>>,
+        cancelled: Arc<AtomicBool>,
+        _permit: Permit,
+    },
+    Tick,
 }
 struct Permit(Arc<AtomicBool>);
 impl Drop for Permit {
@@ -357,33 +485,140 @@ impl Drop for Permit {
         self.0.store(false, Ordering::Release);
     }
 }
+type SharedLatest = Arc<Mutex<Option<Result<RefreshReceipt, RefreshError>>>>;
 pub struct RefreshCoordinator {
     worker: Worker<Request>,
     busy: Arc<AtomicBool>,
+    latest: SharedLatest,
 }
 impl RefreshCoordinator {
     pub fn new() -> Result<Self, WorkerError> {
         Ok(Self {
             worker: Worker::new(1)?,
             busy: Arc::new(AtomicBool::new(false)),
+            latest: Arc::new(Mutex::new(None)),
         })
     }
     pub fn start(&mut self) -> Result<u64, WorkerError> {
-        self.worker.start(
-            |_| Session::new().map_err(|error| format!("{error:?}")),
-            |session, request, stop| {
-                let cancelled = || request.cancelled.load(Ordering::Acquire) || stop.is_requested();
-                let result = session.refresh(request.config, cancelled);
-                if result.is_err() || cancelled() {
-                    session.fail_closed();
+        self.start_impl(None)
+    }
+    /// Explicit experiment: execute periodic ticks only after a successful
+    /// configuration command. No host UI or registry change is implied.
+    pub fn start_automatic(&mut self, interval: Duration) -> Result<u64, WorkerError> {
+        self.start_impl(Some(interval))
+    }
+    fn start_impl(&mut self, interval: Option<Duration>) -> Result<u64, WorkerError> {
+        use super::lifecycle::Phase;
+        if let Phase::Running(g) | Phase::Starting(g) = self.worker.phase() {
+            return Ok(g);
+        }
+        *self.latest.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let latest = Arc::clone(&self.latest);
+        let init = |_: &super::worker::StopToken<Request>| {
+            Session::new().map_err(|error| format!("{error:?}"))
+        };
+        let handler = move |session: &mut Session,
+                            request: Request,
+                            stop: &super::worker::StopToken<Request>| {
+            match request {
+                Request::Refresh {
+                    config,
+                    reply,
+                    cancelled,
+                    _permit,
+                } => {
+                    let cancelled = || cancelled.load(Ordering::Acquire) || stop.is_requested();
+                    // A host configuration supersedes previous automatic receipts.
+                    *latest.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    let result = session.refresh(config, cancelled);
+                    if result.is_err() || cancelled() {
+                        session.fail_closed();
+                    }
+                    if reply.try_send(result).is_err() || cancelled() {
+                        session.fail_closed();
+                    }
                 }
-                // The in-flight guard lives until the reply and cleanup complete.
-                if request.reply.try_send(result).is_err() || cancelled() {
-                    session.fail_closed();
+                Request::Validate {
+                    intent,
+                    reply,
+                    cancelled,
+                    _permit,
+                } => {
+                    if !cancelled.load(Ordering::Acquire) && !stop.is_requested() {
+                        let result = session.validate_selection(intent);
+                        if result.is_err() {
+                            session.fail_closed();
+                        }
+                        if !cancelled.load(Ordering::Acquire) && !stop.is_requested() {
+                            let _ = reply.try_send(result);
+                        }
+                    }
                 }
-                Ok(())
+                Request::Tick => {
+                    if let Some(config) = session.config.clone() {
+                        let result = session.refresh(config, || stop.is_requested());
+                        if result.is_err() {
+                            session.fail_closed();
+                        }
+                        let mut slot = latest.lock().unwrap_or_else(|p| p.into_inner());
+                        // Retain a diagnostic click until the next substantive
+                        // change; no unbounded event queue is maintained.
+                        let substantive = result
+                            .as_ref()
+                            .map_or(true, |r| r.rendered || r.click.is_some());
+                        if slot.is_none() || substantive {
+                            *slot = Some(result);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        match interval {
+            Some(interval) => self
+                .worker
+                .start_periodic(interval, || Request::Tick, init, handler),
+            None => self.worker.start(init, handler),
+        }
+    }
+
+    /// The latest timer result, never an unbounded queue. Old generations are rejected.
+    pub fn take_latest(
+        &self,
+        generation: u64,
+    ) -> Result<Option<Result<RefreshReceipt, RefreshError>>, WorkerError> {
+        if self.worker.phase() != super::lifecycle::Phase::Running(generation) {
+            return Err(WorkerError::StaleGeneration);
+        }
+        Ok(self.latest.lock().unwrap_or_else(|p| p.into_inner()).take())
+    }
+    /// Validate a single opaque click against the current owner frame and
+    /// folder. Returns only an inert name/type receipt; never launches an item.
+    pub fn validate_selection(
+        &self,
+        generation: u64,
+        intent: ClickIntent,
+    ) -> Result<PendingSelection, WorkerError> {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| WorkerError::QueueFull)?;
+        let permit = Permit(Arc::clone(&self.busy));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.worker.try_send(
+            generation,
+            Request::Validate {
+                intent,
+                reply,
+                cancelled: Arc::clone(&cancelled),
+                _permit: permit,
             },
-        )
+        )?;
+        Ok(Pending {
+            reply: receiver,
+            cancelled,
+            finished: false,
+        })
     }
     pub fn wait_ready(&mut self, generation: u64, timeout: Duration) -> Result<(), WorkerError> {
         self.worker.wait_ready(generation, timeout)
@@ -401,14 +636,14 @@ impl RefreshCoordinator {
         let (reply, receiver) = mpsc::sync_channel(1);
         self.worker.try_send(
             generation,
-            Request {
+            Request::Refresh {
                 config,
                 reply,
                 cancelled: Arc::clone(&cancelled),
                 _permit: permit,
             },
         )?;
-        Ok(PendingRefresh {
+        Ok(Pending {
             reply: receiver,
             cancelled,
             finished: false,
@@ -526,13 +761,61 @@ mod tests {
         assert!(recovered.rendered && recovered.state.surface_ready && !recovered.state.visible);
         assert_eq!(recovered.items, 2);
         coordinator.shutdown(false, NATIVE_TIMEOUT).unwrap();
-        let next = coordinator.start().unwrap();
+        let next = coordinator
+            .start_automatic(Duration::from_millis(50))
+            .unwrap();
         coordinator.wait_ready(next, NATIVE_TIMEOUT).unwrap();
         assert!(matches!(
             coordinator.submit(g, config.clone()),
             Err(WorkerError::StaleGeneration)
         ));
-        assert!(tick(&coordinator, next, config).unwrap().rendered);
+        let automatic = tick(&coordinator, next, config.clone()).unwrap();
+        assert!(automatic.rendered);
+        let mut gate = SelectionGate::default();
+        let token = gate.issue(automatic.state.monitor, 1, 0).unwrap();
+        assert!(gate.consume(token));
+        assert!(!gate.consume(token));
+        let expired = gate.issue(automatic.state.monitor, 1, 0).unwrap();
+        gate.pending.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(2);
+        assert!(!gate.consume(expired));
+        let token = gate.issue(automatic.state.monitor, 1, 0).unwrap();
+        let other = gate.issue(automatic.state.monitor, 1, 0).unwrap();
+        assert_ne!(token, other);
+        assert!(!gate.consume(token));
+        assert!(matches!(
+            coordinator.validate_selection(g, other),
+            Err(WorkerError::StaleGeneration)
+        ));
+        let mut rejected = coordinator.validate_selection(next, other).unwrap();
+        let selection_deadline = Instant::now();
+        loop {
+            assert!(
+                selection_deadline.elapsed() < NATIVE_TIMEOUT,
+                "selection validation timed out"
+            );
+            if let Some(result) = rejected.try_result() {
+                assert!(result.unwrap().is_none());
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(config.folder.join("three.txt"), []).unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(result) = coordinator.take_latest(next).unwrap() {
+                let result = result.unwrap();
+                if result.items == 3 {
+                    assert!(result.rendered);
+                    assert!(!result.state.visible);
+                    break;
+                }
+            }
+            assert!(
+                start.elapsed() < NATIVE_TIMEOUT,
+                "automatic refresh did not observe folder change"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         coordinator.shutdown(true, NATIVE_TIMEOUT).unwrap();
     }
 }

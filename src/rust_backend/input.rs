@@ -40,6 +40,9 @@ impl InputQueue {
         }
         self.events.push_back(event);
     }
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && !self.overflow
+    }
     pub fn clear(&mut self) {
         self.events.clear();
         self.overflow = false;
@@ -55,6 +58,7 @@ pub struct ViewportReceipt {
     pub clicked: Option<usize>,
     pub redraw: bool,
     pub overflowed: bool,
+    pub interacted: bool,
 }
 
 #[derive(Default)]
@@ -95,6 +99,16 @@ impl Viewport {
             self.row = layout.scroll_row;
         }
     }
+    /// An action may refer only to a currently rendered, unscrolled cell.
+    pub fn matches_frame(&self, frame: u64, index: usize) -> bool {
+        self.frame == frame
+            && self.layout.as_ref().is_some_and(|layout| {
+                self.row == layout.scroll_row
+                    && index
+                        .checked_sub(layout.first_item)
+                        .is_some_and(|cell| cell < layout.cells.len())
+            })
+    }
     fn hit(&self, x: i32, y: i32) -> Option<usize> {
         let layout = self.layout.as_ref()?;
         // Never translate a click through a desired but not yet rasterized row.
@@ -108,6 +122,7 @@ impl Viewport {
             queue.clear();
             return None;
         }
+        let interacted = !queue.is_empty();
         let overflowed = queue.overflow;
         if overflowed {
             self.reset();
@@ -167,6 +182,7 @@ impl Viewport {
             clicked,
             redraw: self.row != layout.scroll_row || hover != self.rendered_hover,
             overflowed,
+            interacted,
         })
     }
 }

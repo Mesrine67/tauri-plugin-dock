@@ -36,6 +36,11 @@ impl From<WorkerError> for ProbeError {
 enum Request {
     Metrics(SyncSender<io::Result<WindowMetrics>>),
     Window(WindowRequest),
+    ValidateFrame {
+        frame: u64,
+        index: usize,
+        reply: SyncSender<io::Result<bool>>,
+    },
     PollInput {
         cancelled: Arc<AtomicBool>,
         reply: SyncSender<io::Result<Option<ViewportReceipt>>>,
@@ -191,6 +196,15 @@ impl HiddenWindowProbe {
                             let _ = window.set_visible(false);
                         }
                     }
+                    Request::ValidateFrame {
+                        frame,
+                        index,
+                        reply,
+                    } => {
+                        if !stop.is_requested() {
+                            let _ = reply.try_send(window.matches_input_frame(frame, index));
+                        }
+                    }
                     Request::PollInput { cancelled, reply } => {
                         if !stop.is_requested() && !cancelled.load(Ordering::Acquire) {
                             let result = window.poll_input();
@@ -336,6 +350,29 @@ impl HiddenWindowProbe {
     }
     pub fn state(&self, generation: u64, timeout: Duration) -> Result<WindowState, ProbeError> {
         self.window_command(generation, WindowAction::State, timeout)
+    }
+
+    pub fn matches_input_frame(
+        &self,
+        generation: u64,
+        frame: u64,
+        index: usize,
+        timeout: Duration,
+    ) -> Result<bool, ProbeError> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.worker.try_send(
+            generation,
+            Request::ValidateFrame {
+                frame,
+                index,
+                reply,
+            },
+        )?;
+        match receiver.recv_timeout(timeout) {
+            Ok(value) => value.map_err(ProbeError::Window),
+            Err(RecvTimeoutError::Timeout) => Err(WorkerError::Timeout.into()),
+            Err(RecvTimeoutError::Disconnected) => Err(ProbeError::ReplyDisconnected),
+        }
     }
 
     /// Consume owner-window input for the currently visible rendered viewport.

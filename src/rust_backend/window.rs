@@ -599,6 +599,15 @@ impl OwnedHiddenWindow {
         Ok(result)
     }
 
+    /// Reject pending input, hidden/stale surfaces or a replaced viewport.
+    pub fn matches_input_frame(&self, frame: u64, index: usize) -> io::Result<bool> {
+        let state = self.state()?;
+        Ok(state.visible
+            && state.surface_ready
+            && self.input.pending.borrow().is_empty()
+            && self.viewport.borrow().matches_frame(frame, index))
+    }
+
     /// A snapshot reports actual HWND visibility, not merely a requested flag.
     /// Changes in work area/DPI or the private revision revoke the old frame.
     pub fn state(&self) -> io::Result<WindowState> {
@@ -1179,6 +1188,8 @@ mod tests {
         }
         let a = window.poll_input().unwrap().unwrap();
         assert_eq!((a.hover, a.clicked), (Some(0), Some(0)));
+        assert!(window.matches_input_frame(a.frame, 0).unwrap());
+        assert!(!window.matches_input_frame(a.frame, 10).unwrap());
         assert!(!window.state().unwrap().foreground);
         let mut screen = POINT { x, y };
         assert_ne!(unsafe { ClientToScreen(window.hwnd, &mut screen) }, 0);
@@ -1192,6 +1203,7 @@ mod tests {
             SendMessageW(window.hwnd, WM_LBUTTONDOWN, 0, pack(x, y));
             SendMessageW(window.hwnd, WM_LBUTTONUP, 0, pack(x, y));
         }
+        assert!(!window.matches_input_frame(a.frame, 0).unwrap());
         let b = window.poll_input().unwrap().unwrap();
         assert_eq!((b.scroll_row, b.hover, b.clicked), (1, None, None));
         let next = compute(LayoutInput {
@@ -1215,6 +1227,8 @@ mod tests {
         }
         let c = window.poll_input().unwrap().unwrap();
         assert_ne!(c.frame, a.frame);
+        assert!(!window.matches_input_frame(a.frame, 0).unwrap());
+        assert!(window.matches_input_frame(c.frame, 2).unwrap());
         assert_eq!(c.clicked, Some(2));
         unsafe { SendMessageW(window.hwnd, WM_MOUSELEAVE, 0, 0) };
         assert_eq!(window.poll_input().unwrap().unwrap().hover, None);

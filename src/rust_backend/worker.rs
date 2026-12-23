@@ -143,7 +143,7 @@ impl<C> Mailbox<C> {
         }
     }
 
-    fn next(&self) -> Result<Option<C>, WorkerError> {
+    fn next(&self, periodic: Option<(Duration, fn() -> C)>) -> Result<Option<C>, WorkerError> {
         #[cfg(all(windows, feature = "rust-native-window"))]
         if let WaitMode::Native(wake) = &self.wait_mode {
             loop {
@@ -177,7 +177,19 @@ impl<C> Mailbox<C> {
             if let Some(command) = state.commands.pop_front() {
                 return Ok(Some(command));
             }
-            state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+            if let Some((interval, tick)) = periodic {
+                let (next, elapsed) = self
+                    .changed
+                    .wait_timeout(state, interval)
+                    .unwrap_or_else(|p| p.into_inner());
+                state = next;
+                if elapsed.timed_out() && !state.stop && state.commands.is_empty() {
+                    drop(state);
+                    return Ok(Some(tick()));
+                }
+            } else {
+                state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+            }
         }
     }
 }
@@ -253,7 +265,26 @@ impl<C: Send + 'static> Worker<C> {
         I: FnOnce(&StopToken<C>) -> Result<S, String> + Send + 'static,
         H: FnMut(&mut S, C, &StopToken<C>) -> Result<(), String> + Send + 'static,
     {
-        self.start_inner(init, handler, WaitMode::Portable)
+        self.start_inner(init, handler, WaitMode::Portable, None)
+    }
+
+    /// An owner-controlled idle timer, with no accumulated ticks and command/stop priority.
+    pub fn start_periodic<S, I, H>(
+        &mut self,
+        interval: Duration,
+        tick: fn() -> C,
+        init: I,
+        handler: H,
+    ) -> Result<u64, WorkerError>
+    where
+        S: 'static,
+        I: FnOnce(&StopToken<C>) -> Result<S, String> + Send + 'static,
+        H: FnMut(&mut S, C, &StopToken<C>) -> Result<(), String> + Send + 'static,
+    {
+        if interval < Duration::from_millis(10) || interval > Duration::from_secs(60) {
+            return Err(WorkerError::Lifecycle("invalid idle interval"));
+        }
+        self.start_inner(init, handler, WaitMode::Portable, Some((interval, tick)))
     }
 
     /// Start a dedicated Win32 window/COM owner with an integrated message
@@ -272,7 +303,7 @@ impl<C: Send + 'static> Worker<C> {
         }
         let wake =
             native_wake::Wake::new().map_err(|error| WorkerError::Startup(error.to_string()))?;
-        self.start_inner(init, handler, WaitMode::Native(wake))
+        self.start_inner(init, handler, WaitMode::Native(wake), None)
     }
 
     fn start_inner<S, I, H>(
@@ -280,6 +311,7 @@ impl<C: Send + 'static> Worker<C> {
         init: I,
         mut handler: H,
         wait_mode: WaitMode,
+        periodic: Option<(Duration, fn() -> C)>,
     ) -> Result<u64, WorkerError>
     where
         S: 'static,
@@ -325,7 +357,7 @@ impl<C: Send + 'static> Worker<C> {
                         state.ready = true;
                         shared.changed.notify_all();
                     }
-                    while let Some(command) = shared.next()? {
+                    while let Some(command) = shared.next(periodic)? {
                         handler(&mut worker_state, command, &token)
                             .map_err(WorkerError::Handler)?;
                     }
@@ -506,6 +538,33 @@ mod tests {
     const LONG: Duration = Duration::from_secs(3);
     const SHORT: Duration = Duration::from_millis(10);
 
+    #[test]
+    fn idle_timer_is_bounded_and_stops_without_backlog() {
+        let mut worker = Worker::<u8>::new(1).unwrap();
+        let (send, receive) = mpsc::channel();
+        let generation = worker
+            .start_periodic(
+                Duration::from_millis(20),
+                || 0,
+                |_| Ok(()),
+                move |_, command, _| send.send(command).map_err(|error| error.to_string()),
+            )
+            .unwrap();
+        worker.wait_ready(generation, LONG).unwrap();
+        assert_eq!(receive.recv_timeout(LONG).unwrap(), 0);
+        worker.try_send(generation, 1).unwrap();
+        let start = Instant::now();
+        loop {
+            let item = receive.recv_timeout(LONG).unwrap();
+            if item == 1 {
+                break;
+            }
+            assert!(start.elapsed() < LONG);
+        }
+        worker.shutdown(true, LONG).unwrap();
+        assert!(receive.try_iter().all(|value| value == 0));
+        assert!(receive.recv_timeout(SHORT).is_err());
+    }
     #[test]
     fn rejects_unbounded_capacity() {
         assert!(matches!(

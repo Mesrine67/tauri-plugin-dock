@@ -21,7 +21,8 @@ pub mod api {
     pub mod experimental {
         use crate::rust_backend::paint::{Appearance, Backdrop};
         pub use crate::rust_backend::refresh::{
-            PendingRefresh, RefreshConfig, RefreshCoordinator, RefreshError, RefreshReceipt,
+            ClickIntent, PendingRefresh, PendingSelection, RefreshConfig, RefreshCoordinator,
+            RefreshError, RefreshReceipt, ValidatedSelection,
         };
         pub use crate::settings::DockSettings;
 
