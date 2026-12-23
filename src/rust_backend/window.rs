@@ -1,5 +1,7 @@
-//! Experimental owner-thread Win32/COM primitives. These never show a window,
-//! change process DPI awareness, hook input, or touch a host/foreign HWND.
+//! Experimental owner-thread Win32/COM primitives for a private window.
+//! No process DPI changes, host/foreign HWND control or input hooks.
+use super::layout::{place_extent, Rect};
+use std::cell::Cell;
 use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -11,9 +13,9 @@ use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
-        MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST,
+        MonitorFromPoint, MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+        MONITORINFO, MONITOR_DEFAULTTONEAREST,
     },
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
@@ -21,12 +23,18 @@ use windows_sys::Win32::{
         Threading::{GetCurrentProcessId, GetCurrentThreadId},
     },
     UI::{
-        HiDpi::GetDpiForWindow,
+        HiDpi::{
+            GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        },
         WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW,
-            GetWindowThreadProcessId, IsWindowVisible, RegisterClassW, UnregisterClassW,
-            UpdateLayeredWindow, ULW_ALPHA, WM_CLOSE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetForegroundWindow,
+            GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+            RegisterClassW, SetWindowLongPtrW, SetWindowPos, UnregisterClassW, UpdateLayeredWindow,
+            GWLP_USERDATA, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, ULW_ALPHA, WM_CLOSE,
+            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_SETTINGCHANGE, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -62,8 +70,26 @@ impl Drop for StaApartment {
     }
 }
 
+/// Scoped exclusively to the dedicated native worker, never the Tauri host.
+struct PerMonitorDpi(DPI_AWARENESS_CONTEXT);
+impl PerMonitorDpi {
+    fn enter() -> io::Result<Self> {
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if previous.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(previous))
+    }
+}
+impl Drop for PerMonitorDpi {
+    fn drop(&mut self) {
+        unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
+}
+
 /// Monitor coordinates as returned by Win32, in the caller's DPI context.
-/// Negative origins are valid. No change to process/thread DPI awareness is made.
+/// Negative origins are valid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScreenRect {
     pub left: i32,
@@ -87,6 +113,13 @@ impl ScreenRect {
             bottom: rect.bottom,
         })
     }
+
+    pub fn extent(self) -> (u32, u32) {
+        (
+            (i64::from(self.right) - i64::from(self.left)) as u32,
+            (i64::from(self.bottom) - i64::from(self.top)) as u32,
+        )
+    }
 }
 
 /// Snapshot of the effective window DPI and current nearest monitor work area.
@@ -97,9 +130,48 @@ pub struct WindowMetrics {
     pub work_area: ScreenRect,
 }
 
-static NEXT_CLASS: AtomicU64 = AtomicU64::new(1);
+/// A monitor/layout lease scoped to this window and its display revision.
+/// It cannot be constructed by a host or applied to a replacement HWND.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MonitorTicket {
+    pub metrics: WindowMetrics,
+    window_id: u64,
+    revision: isize,
+}
 
-/// One unshown, non-activating top-level window and its private registered class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowState {
+    pub monitor: MonitorTicket,
+    pub bounds: ScreenRect,
+    pub surface_ready: bool,
+    pub visible: bool,
+    pub foreground: bool,
+}
+
+static NEXT_CLASS: AtomicU64 = AtomicU64::new(1);
+const QUIET_POSITION: u32 = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn monitor_work_area(monitor: HMONITOR) -> io::Result<ScreenRect> {
+    if monitor.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no nearest monitor",
+        ));
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    ScreenRect::from_win32(info.rcWork)
+}
+
+/// Initially hidden, non-activating top-level window and its private registered class.
 /// Its HWND is never exposed. The owned STA guard outlives window teardown;
 /// the thread-local marker prevents moving/sharing ownership across threads.
 pub struct OwnedHiddenWindow {
@@ -107,12 +179,22 @@ pub struct OwnedHiddenWindow {
     instance: HINSTANCE,
     class_name: Vec<u16>,
     owner_thread: u32,
+    window_id: u64,
+    surface: Cell<Option<MonitorTicket>>,
     _apartment: StaApartment,
+    _dpi: Option<PerMonitorDpi>,
     _thread_local: PhantomData<Rc<()>>,
 }
 
 impl OwnedHiddenWindow {
     pub fn create(apartment: StaApartment) -> io::Result<Self> {
+        Self::create_inner(apartment, None)
+    }
+    /// One window per dedicated worker; scoped DPI context never touches the host.
+    pub fn create_per_monitor(apartment: StaApartment) -> io::Result<Self> {
+        Self::create_inner(apartment, Some(PerMonitorDpi::enter()?))
+    }
+    fn create_inner(apartment: StaApartment, dpi: Option<PerMonitorDpi>) -> io::Result<Self> {
         let owner_thread = unsafe { GetCurrentThreadId() };
         debug_assert_eq!(apartment.owner_thread, owner_thread);
 
@@ -147,12 +229,15 @@ impl OwnedHiddenWindow {
             instance,
             class_name,
             owner_thread,
+            window_id: id,
+            surface: Cell::new(None),
             _apartment: apartment,
+            _dpi: dpi,
             _thread_local: PhantomData,
         };
         // SAFETY: only our registered class is instantiated, without parent,
         // external handles/payload, WS_VISIBLE or activation. The callback
-        // performs no application calls and has no Rust state to dereference.
+        // stores only a revision integer in this private class, no Rust pointer.
         window.hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
@@ -218,13 +303,25 @@ impl OwnedHiddenWindow {
                 "experimental window is not hidden",
             ));
         }
+        // An arbitrary hidden test raster must never be shown.
+        self.surface.set(None);
+        self.present_bgra(width, height, pixels, None)
+    }
+
+    fn present_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        destination: Option<POINT>,
+    ) -> io::Result<()> {
         let size = checked_bgra_size(width, height, pixels)?;
         let dib = OwnedDib::create(size, pixels)?;
         // Reconfirm identity and hidden state immediately before presentation.
-        if !self.owns_window() || unsafe { IsWindowVisible(self.hwnd) } != 0 {
+        if !self.owns_window() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "hidden window ownership changed",
+                "window ownership changed",
             ));
         }
         let src = POINT { x: 0, y: 0 };
@@ -243,7 +340,7 @@ impl OwnedHiddenWindow {
             UpdateLayeredWindow(
                 self.hwnd,
                 null_mut(),
-                null(),
+                destination.as_ref().map_or(null(), |p| p as *const POINT),
                 &size,
                 dib.dc,
                 &src,
@@ -257,7 +354,7 @@ impl OwnedHiddenWindow {
         }
         Ok(())
     }
-    /// Queries metrics only on the owned hidden window, with no side effects.
+    /// Queries metrics only on the owned window, with no side effects.
     pub fn metrics(&self) -> io::Result<WindowMetrics> {
         if !self.owns_window() {
             return Err(io::Error::new(
@@ -268,24 +365,190 @@ impl OwnedHiddenWindow {
         let dpi = NonZeroU32::new(unsafe { GetDpiForWindow(self.hwnd) })
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "window DPI unavailable"))?;
         let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
-        if monitor.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no nearest monitor",
-            ));
-        }
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: MONITORINFO is correctly sized and valid for output.
-        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
         Ok(WindowMetrics {
             dpi,
-            work_area: ScreenRect::from_win32(info.rcWork)?,
+            work_area: monitor_work_area(monitor)?,
         })
+    }
+
+    fn ticket(&self) -> io::Result<MonitorTicket> {
+        let metrics = self.metrics()?;
+        // No pointer payload; the dedicated WndProc owns this revision integer.
+        let revision = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) };
+        if revision == isize::MAX {
+            return Err(io::Error::other("display revision exhausted"));
+        }
+        Ok(MonitorTicket {
+            metrics,
+            window_id: self.window_id,
+            revision,
+        })
+    }
+
+    pub fn validate_ticket(&self, ticket: MonitorTicket) -> io::Result<()> {
+        let current = match self.ticket() {
+            Ok(current) => current,
+            Err(error) => {
+                self.surface.set(None);
+                let _ = self.set_visible(false);
+                return Err(error);
+            }
+        };
+        // Reject stale input without hiding a newer valid surface, but revoke
+        // a previously visible frame if the actual monitor has drifted.
+        if self.surface.get().is_some_and(|shown| shown != current) {
+            self.surface.set(None);
+            self.set_visible(false)?;
+        }
+        if current != ticket {
+            return Err(invalid("stale monitor ticket; prepare a new snapshot"));
+        }
+        Ok(())
+    }
+
+    /// Hide and clear the old raster before choosing a monitor by physical
+    /// coordinates. A tiny hidden anchor avoids selecting based on old size.
+    pub fn prepare_monitor(&self, point: Option<(i32, i32)>) -> io::Result<MonitorTicket> {
+        if !self.owns_window() {
+            return Err(invalid("window ownership changed"));
+        }
+        self.set_visible(false)?;
+        self.surface.set(None);
+        unsafe { bump_revision(self.hwnd) };
+        let monitor = match point {
+            Some((x, y)) => unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) },
+            None => unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) },
+        };
+        let area = monitor_work_area(monitor)?;
+        if unsafe {
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                area.left,
+                area.top,
+                1,
+                1,
+                QUIET_POSITION,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let ticket = self.ticket()?;
+        if ticket.metrics.work_area != area {
+            return Err(invalid("monitor changed during selection"));
+        }
+        Ok(ticket)
+    }
+
+    /// Present only on the chosen monitor, using actual current DPI and a
+    /// clamped physical placement. Resizing/moving cannot activate the HWND.
+    /// No implicit show. A failed or invalidated frame cannot be shown.
+    pub fn present_monitor_bgra(
+        &self,
+        ticket: MonitorTicket,
+        offset: (i32, i32),
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> io::Result<()> {
+        self.validate_ticket(ticket)?;
+        checked_bgra_size(width, height, pixels)?;
+        let a = ticket.metrics.work_area;
+        let (x, y) = place_extent(
+            Rect {
+                left: a.left,
+                top: a.top,
+                right: a.right,
+                bottom: a.bottom,
+            },
+            width as i32,
+            height as i32,
+            offset.0,
+            offset.1,
+        )
+        .map_err(invalid)?;
+        self.surface.set(None);
+        if let Err(error) = self
+            .present_bgra(width, height, pixels, Some(POINT { x, y }))
+            .and_then(|_| self.validate_ticket(ticket))
+        {
+            let _ = self.set_visible(false);
+            return Err(error);
+        }
+        self.surface.set(Some(ticket));
+        Ok(())
+    }
+
+    /// A snapshot reports actual HWND visibility, not merely a requested flag.
+    /// Changes in work area/DPI or the private revision revoke the old frame.
+    pub fn state(&self) -> io::Result<WindowState> {
+        let monitor = match self.ticket() {
+            Ok(monitor) => monitor,
+            Err(error) => {
+                self.surface.set(None);
+                let _ = self.set_visible(false);
+                return Err(error);
+            }
+        };
+        let surface_ready = self.surface.get() == Some(monitor);
+        if !surface_ready {
+            self.surface.set(None);
+            if unsafe { IsWindowVisible(self.hwnd) } != 0 {
+                self.set_visible(false)?;
+            }
+        }
+        let mut bounds = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut bounds) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(WindowState {
+            monitor,
+            bounds: ScreenRect::from_win32(bounds)?,
+            surface_ready,
+            visible: unsafe { IsWindowVisible(self.hwnd) } != 0,
+            foreground: unsafe { GetForegroundWindow() } == self.hwnd,
+        })
+    }
+
+    /// A show needs a valid monitor-aware surface. Hide is always available.
+    pub fn set_visible(&self, visible: bool) -> io::Result<()> {
+        if !self.owns_window() {
+            return Err(invalid("window ownership changed"));
+        }
+        if visible {
+            if let Some(ticket) = self.surface.get() {
+                self.validate_ticket(ticket)?;
+            } else {
+                if unsafe { IsWindowVisible(self.hwnd) } != 0 {
+                    self.set_visible(false)?;
+                }
+                return Err(invalid("no valid surface for this monitor"));
+            }
+        }
+        let flags = QUIET_POSITION
+            | SWP_NOMOVE
+            | SWP_NOSIZE
+            | if visible {
+                SWP_SHOWWINDOW
+            } else {
+                SWP_HIDEWINDOW
+            };
+        if unsafe { SetWindowPos(self.hwnd, null_mut(), 0, 0, 0, 0, flags) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if visible {
+            let ticket = self
+                .surface
+                .get()
+                .ok_or_else(|| invalid("display invalidated during show"))?;
+            self.validate_ticket(ticket)?;
+            if unsafe { IsWindowVisible(self.hwnd) } == 0 {
+                self.surface.set(None);
+                return Err(invalid("display invalidated during show"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -403,6 +666,12 @@ impl Drop for OwnedHiddenWindow {
     }
 }
 
+/// GWLP_USERDATA holds only a monotonic revision, never a Rust pointer.
+unsafe fn bump_revision(hwnd: HWND) {
+    let next = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }.saturating_add(1);
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, next) };
+}
+
 unsafe extern "system" fn hidden_window_proc(
     hwnd: HWND,
     message: u32,
@@ -411,6 +680,26 @@ unsafe extern "system" fn hidden_window_proc(
 ) -> LRESULT {
     // The Rust owner, not arbitrary WM_CLOSE requests, controls destruction.
     if message == WM_CLOSE {
+        return 0;
+    }
+    if message == WM_MOUSEACTIVATE {
+        return MA_NOACTIVATE as LRESULT;
+    }
+    if matches!(message, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE) {
+        // This is our private window. Do not retain or dereference the suggested
+        // RECT; hide now and let a fresh monitor-aware raster choose its size.
+        unsafe {
+            bump_revision(hwnd);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                QUIET_POSITION | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW,
+            );
+        }
         return 0;
     }
     // SAFETY: these are exactly the arguments from Win32; no pointer payload
@@ -621,6 +910,60 @@ mod tests {
             (after.left, after.top, after.right, after.bottom)
         );
         assert!(other.owns_window());
+    }
+
+    #[test]
+    fn actual_display_messages_revoke_surface_and_thread_dpi_is_restored() {
+        use windows_sys::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext,
+            GetWindowDpiAwarenessContext,
+        };
+        let previous = unsafe { GetThreadDpiAwarenessContext() };
+        let window =
+            OwnedHiddenWindow::create_per_monitor(StaApartment::initialize().unwrap()).unwrap();
+        assert_ne!(
+            unsafe {
+                AreDpiAwarenessContextsEqual(
+                    GetWindowDpiAwarenessContext(window.hwnd),
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                )
+            },
+            0
+        );
+        let area = window.metrics().unwrap().work_area;
+        let mut ticket = window
+            .prepare_monitor(Some((area.right - 1, area.bottom - 1)))
+            .unwrap();
+        for message in [WM_DPICHANGED, WM_DISPLAYCHANGE, WM_SETTINGCHANGE] {
+            // Completely transparent 4x4 HWND, no interaction with other windows.
+            window
+                .present_monitor_bgra(ticket, (i32::MAX, i32::MAX), 4, 4, &[0; 64])
+                .unwrap();
+            let position = window.state().unwrap().bounds;
+            let work = ticket.metrics.work_area;
+            assert_eq!((position.right, position.bottom), (work.right, work.bottom));
+            window.set_visible(true).unwrap();
+            assert!(window.state().unwrap().visible);
+            assert_eq!(
+                unsafe { SendMessageW(window.hwnd, WM_MOUSEACTIVATE, 0, 0) },
+                MA_NOACTIVATE as LRESULT
+            );
+            // Dispatch only to this fixture; do not alter real Windows settings.
+            unsafe { SendMessageW(window.hwnd, message, 0, 0) };
+            let state = window.state().unwrap();
+            assert!(!state.visible && !state.surface_ready && !state.foreground);
+            assert_ne!(state.monitor, ticket);
+            assert!(window.set_visible(true).is_err());
+            assert!(window
+                .present_monitor_bgra(ticket, (0, 0), 4, 4, &[0; 64])
+                .is_err());
+            ticket = window.prepare_monitor(None).unwrap();
+        }
+        drop(window);
+        assert_ne!(
+            unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), previous) },
+            0
+        );
     }
 
     #[test]

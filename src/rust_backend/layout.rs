@@ -137,13 +137,22 @@ pub fn compute(input: LayoutInput) -> Result<Layout, &'static str> {
 /// Position at the left of the work area, vertically centered, with physical
 /// pixel offsets. i64 arithmetic handles negative coordinates and avoids overflow.
 pub fn place(work: Rect, layout: &Layout, dx: i32, dy: i32) -> Result<(i32, i32), &'static str> {
+    place_extent(work, layout.width, layout.height, dx, dy)
+}
+pub fn place_extent(
+    work: Rect,
+    width: i32,
+    height: i32,
+    dx: i32,
+    dy: i32,
+) -> Result<(i32, i32), &'static str> {
     let (left, top, right, bottom) = (
         i64::from(work.left),
         i64::from(work.top),
         i64::from(work.right),
         i64::from(work.bottom),
     );
-    let (w, h) = (i64::from(layout.width), i64::from(layout.height));
+    let (w, h) = (i64::from(width), i64::from(height));
     if w <= 0 || h <= 0 || right - left < w || bottom - top < h {
         return Err("panel does not fit work area");
     }
