@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Opt-in Tauri instance using the same existing permission/command names.
-//! The default plugin factory and native commands are untouched.
+//! The single managed Rust Dock instance; existing permission/command names.
 use crate::{
-    api::experimental::refresh_config,
+    api::native::refresh_config,
     commands::DockStatus,
     rust_backend::{host::HostController, refresh::ValidatedSelection},
     settings::{self, DockSettings},
@@ -43,19 +42,19 @@ impl HostDock {
         action: impl FnOnce(&mut HostState) -> Result<T, String>,
     ) -> Result<T, String> {
         if self.exiting.load(Ordering::Acquire) {
-            return Err("Experimental Dock is shutting down".into());
+            return Err("Dock is shutting down".into());
         }
         let mut state = self
             .state
             .try_lock()
-            .map_err(|_| "Experimental Dock is busy".to_string())?;
+            .map_err(|_| "Dock is busy".to_string())?;
         if self.exiting.load(Ordering::Acquire) {
-            return Err("Experimental Dock is shutting down".into());
+            return Err("Dock is shutting down".into());
         }
         let result = action(&mut state);
         if self.exiting.load(Ordering::Acquire) {
             let _ = state.controller.close(true);
-            return Err("Experimental Dock is shutting down".into());
+            return Err("Dock is shutting down".into());
         }
         result
     }
@@ -149,7 +148,7 @@ impl HostDock {
                     false
                 }
             };
-            // Existing schema/registry path, but never notify or launch C++.
+            // Existing schema/registry path, through the in-process Rust owner.
             settings::save_registry(config.clone())?;
             if visible {
                 let refresh = (|| {
@@ -179,9 +178,7 @@ impl HostDock {
                 return state.controller.close(true);
             }
             if Instant::now() >= deadline {
-                return Err(
-                    "Experimental Dock terminal shutdown awaiting in-flight command".into(),
-                );
+                return Err("Dock terminal shutdown awaiting in-flight command".into());
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -307,23 +304,20 @@ async fn operation<R: Runtime, T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app
             .try_state::<HostDock>()
-            .ok_or_else(|| "Experimental Dock is not initialized".to_string())?;
+            .ok_or_else(|| "Dock is not initialized".to_string())?;
         action(&state, &app)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Explicit plugin setup; the old engine's terminal gate prevents both renderers
-/// from being selected in the same process, even by a legacy Rust tray caller.
+/// Install exactly one managed Rust Dock instance in this Tauri application.
 pub(crate) fn setup<R: Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn std::error::Error>> {
     if app.try_state::<HostDock>().is_some() {
-        return Err(io::Error::other("Experimental Dock already installed").into());
+        return Err(io::Error::other("Dock already installed").into());
     }
-    #[cfg(not(feature = "rust-only"))]
-    crate::native::shutdown().map_err(io::Error::other)?;
     if !app.manage(HostDock::new().map_err(io::Error::other)?) {
-        return Err(io::Error::other("Experimental Dock already managed").into());
+        return Err(io::Error::other("Dock already managed").into());
     }
     Ok(())
 }
@@ -366,7 +360,10 @@ async fn close<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 }
 #[tauri::command]
 fn open_settings() -> Result<(), String> {
-    Err("Experimental Dock does not open the legacy native settings dialog; use the existing host settings page".into())
+    Err(
+        "Dock does not open the legacy native settings dialog; use the existing host settings page"
+            .into(),
+    )
 }
 #[tauri::command]
 async fn set_monitor<R: Runtime>(app: AppHandle<R>, monitor_id: String) -> Result<(), String> {

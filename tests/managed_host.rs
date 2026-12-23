@@ -9,7 +9,7 @@ use tauri::{
     webview::InvokeRequest,
     Manager, WebviewWindowBuilder,
 };
-use tauri_plugin_dock::api::experimental::HostDock;
+use tauri_plugin_dock::api::HostDock;
 
 #[derive(Debug, Deserialize)]
 struct Status {
@@ -18,28 +18,19 @@ struct Status {
 }
 
 #[test]
-fn explicit_plugin_instance_routes_existing_ipc_without_starting_legacy_renderer() {
-    // Separate test executable: the legacy terminal gate is process-wide.
+fn default_plugin_instance_routes_existing_ipc_to_the_rust_owner() {
     let mut context = mock_context(noop_assets());
     for name in ["get_status", "hide", "open_settings"] {
         context
             .runtime_authority_mut()
             .__allow_command(format!("plugin:dock|{name}"), ExecutionContext::Local);
     }
-    #[cfg(not(feature = "rust-only"))]
-    let plugin = tauri_plugin_dock::init_experimental();
-    #[cfg(feature = "rust-only")]
-    let plugin = tauri_plugin_dock::init();
-    let app = mock_builder().plugin(plugin).build(context).unwrap();
+    let app = mock_builder()
+        .plugin(tauri_plugin_dock::init())
+        .build(context)
+        .unwrap();
     let state = app.state::<HostDock>();
     assert!(!state.visible().unwrap());
-    #[cfg(not(feature = "rust-only"))]
-    assert!(
-        tauri_plugin_dock::api::show().is_err(),
-        "legacy C++ was not terminally gated"
-    );
-
-    #[cfg(feature = "rust-only")]
     assert!(!tauri_plugin_dock::api::managed(app.handle())
         .unwrap()
         .visible()

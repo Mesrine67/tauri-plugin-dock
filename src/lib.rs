@@ -1,12 +1,10 @@
 //! Native Windows Dock plugin for Tauri 2.
 mod commands;
 #[cfg(all(windows, feature = "rust-native-d2d"))]
-mod experimental_host;
-#[cfg(all(windows, not(feature = "rust-only")))]
-mod native;
+mod managed_host;
 mod settings;
 
-/// Experimental geometry and lifecycle core; not a runtime backend selector.
+/// Shared Rust geometry, lifecycle and the sole Windows native renderer.
 #[cfg(any(test, feature = "rust-backend-core"))]
 pub mod rust_backend;
 
@@ -17,11 +15,10 @@ use tauri::{
 
 /// Rust-side API for a host app's tray menu or global shortcut callbacks.
 pub mod api {
-    /// Explicit Rust-only experimental API. No Tauri command, tray callback,
-    /// startup hook or production backend switch is installed by this module.
+    /// Rust-native host types and test primitives; the ordinary plugin uses this engine.
     #[cfg(all(windows, feature = "rust-native-d2d"))]
-    pub mod experimental {
-        pub use crate::experimental_host::HostDock;
+    pub mod native {
+        pub use crate::managed_host::HostDock;
         use crate::rust_backend::paint::{Appearance, Backdrop};
         pub use crate::rust_backend::refresh::{
             ClickIntent, PendingRefresh, PendingSelection, RefreshConfig, RefreshCoordinator,
@@ -116,14 +113,14 @@ pub mod api {
         }
     }
 
-    #[cfg(all(windows, not(feature = "rust-only")))]
-    pub use crate::native::{close, hide, open_settings, set_monitor, show, toggle};
-    /// Rust-only host callers use the managed state instead of the legacy
-    /// global C++ bridge. These methods may wait; use a host blocking task.
-    #[cfg(all(windows, feature = "rust-only"))]
-    pub use experimental::HostDock;
+    /// Compatibility alias for the earlier Rust candidate module; same engine.
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    pub use native as experimental;
+    /// These managed methods may wait; use a host blocking task.
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    pub use native::HostDock;
 
-    #[cfg(all(windows, feature = "rust-only"))]
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
     pub fn managed<R: tauri::Runtime>(
         app: &tauri::AppHandle<R>,
     ) -> Result<tauri::State<'_, HostDock>, String> {
@@ -138,25 +135,25 @@ pub mod api {
             .map(|v| !v.toggle_mode)
             .unwrap_or(false)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, feature = "rust-native-d2d")))]
     pub fn toggle() -> Result<(), String> {
         Err("Dock requires Windows".into())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, feature = "rust-native-d2d")))]
     pub fn close() -> Result<(), String> {
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, feature = "rust-native-d2d")))]
     pub fn open_settings() -> Result<(), String> {
         Err("Dock requires Windows".into())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, feature = "rust-native-d2d")))]
     pub fn set_monitor(_monitor: &str) -> Result<(), String> {
         Err("Dock requires Windows".into())
     }
 }
 
-#[cfg(not(all(windows, feature = "rust-only")))]
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("dock")
         .invoke_handler(tauri::generate_handler![
@@ -170,28 +167,19 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::get_settings,
             commands::set_settings,
         ])
-        .on_event(|_, event| {
-            #[cfg(windows)]
-            if matches!(event, tauri::RunEvent::Exit) {
-                if let Err(error) = crate::native::shutdown() {
-                    eprintln!("{error}");
-                }
-            }
-            #[cfg(not(windows))]
-            let _ = event;
-        })
         .build()
 }
 
-/// Candidate Rust-only package uses the ordinary plugin entrypoint.
-#[cfg(all(windows, feature = "rust-only"))]
+/// Windows uses the single Rust renderer through the ordinary plugin entrypoint.
+#[cfg(all(windows, feature = "rust-native-d2d"))]
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     rust_plugin()
 }
 
-/// Explicit compile-time feature + per-plugin instance opt-in. The existing
-/// init() remains C++; never install both variants in the same app.
+/// Compatibility alias for earlier candidate hosts; never install both
+/// aliases in the same application.
 #[cfg(all(windows, feature = "rust-native-d2d"))]
+#[deprecated(note = "Use init(); the Rust engine is now the only renderer")]
 pub fn init_experimental<R: Runtime>() -> TauriPlugin<R> {
     rust_plugin()
 }
@@ -200,11 +188,11 @@ pub fn init_experimental<R: Runtime>() -> TauriPlugin<R> {
 fn rust_plugin<R: Runtime>() -> TauriPlugin<R> {
     use tauri::Manager;
     Builder::new("dock")
-        .setup(|app, _| experimental_host::setup(app))
-        .invoke_handler(experimental_host::invoke_handler::<R>())
+        .setup(|app, _| managed_host::setup(app))
+        .invoke_handler(managed_host::invoke_handler::<R>())
         .on_event(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                if let Some(state) = app.try_state::<experimental_host::HostDock>() {
+                if let Some(state) = app.try_state::<managed_host::HostDock>() {
                     if let Err(error) = state.shutdown() {
                         eprintln!("{error}");
                     }

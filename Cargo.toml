@@ -10,8 +10,9 @@ links = "tauri-plugin-dock"
 exclude = ["/guest-js", "/package.json", "/tsconfig.json", "/examples"]
 
 [features]
+default = ["rust-native-d2d"]
 rust-backend-core = []
-# Candidate package with no native C++ build or FFI. Final default planned after CI and host qualification.
+# Compatibility alias for the original candidate feature; all builds use the same Rust engine.
 rust-only = ["rust-native-d2d"]
 rust-native-window = ["rust-backend-core", "dep:windows-sys"]
 rust-native-d2d = ["rust-native-window", "dep:windows"]
@@ -31,7 +32,6 @@ tauri = { version = "2", default-features = false, features = ["test"] }
 
 [build-dependencies]
 tauri-plugin = { version = "2", features = ["build"] }
-cc = "1"
 
 [package.metadata.platforms.support]
 windows = { level = "full", notes = "Win32 and Direct2D" }
