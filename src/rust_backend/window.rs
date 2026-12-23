@@ -50,8 +50,9 @@ use windows_sys::Win32::{
             GWLP_USERDATA, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, ULW_ALPHA, WM_CANCELMODE,
             WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN,
-            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTINGCHANGE,
-            WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+            WM_SETTINGCHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_POPUP,
         },
     },
 };
@@ -1123,6 +1124,10 @@ unsafe extern "system" fn hidden_window_proc(
                 track_leave(hwnd, &sink);
                 return 0;
             }
+            WM_RBUTTONUP => {
+                sink.push(InputEvent::Dismiss);
+                return 0;
+            }
             WM_LBUTTONDOWN | WM_LBUTTONUP => {
                 let (x, y) = signed_pair(lparam);
                 sink.push(if message == WM_LBUTTONDOWN {
@@ -1582,6 +1587,14 @@ mod tests {
         assert!(!window.matches_input_frame(a.frame, 0).unwrap());
         assert!(window.matches_input_frame(c.frame, 2).unwrap());
         assert_eq!(c.clicked, Some(2));
+        unsafe {
+            SendMessageW(window.hwnd, WM_LBUTTONDOWN, 0, pack(x, y));
+            SendMessageW(window.hwnd, WM_RBUTTONUP, 0, pack(x, y));
+            SendMessageW(window.hwnd, WM_LBUTTONUP, 0, pack(x, y));
+        }
+        let dismissed = window.poll_input().unwrap().unwrap();
+        assert!(dismissed.dismissed);
+        assert_eq!(dismissed.clicked, None);
         unsafe { SendMessageW(window.hwnd, WM_MOUSELEAVE, 0, 0) };
         assert_eq!(window.poll_input().unwrap().unwrap().hover, None);
         window.set_visible(false).unwrap();

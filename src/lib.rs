@@ -81,6 +81,7 @@ pub mod api {
                 animations: settings.animations,
                 center_cursor: settings.center_cursor,
                 request_focus: false,
+                preview: false,
             })
         }
 

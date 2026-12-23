@@ -242,6 +242,7 @@ mod tests {
             animations: true,
             center_cursor: false,
             request_focus: false,
+            preview: false,
         };
         assert!(!HostController::new().unwrap().actions_enabled);
         let mut host = HostController::new_with_actions().unwrap();

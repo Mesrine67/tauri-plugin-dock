@@ -45,6 +45,8 @@ pub struct RefreshConfig {
     pub animations: bool,
     pub center_cursor: bool,
     pub request_focus: bool,
+    /// Visible host settings preview: never focus, launch or dismiss via input.
+    pub preview: bool,
 }
 
 #[derive(Debug)]
@@ -83,6 +85,7 @@ pub struct RefreshReceipt {
     pub items: usize,
     pub scroll_row: usize,
     pub rendered: bool,
+    pub dismissed: bool,
     /// An opaque, short-lived one-use item selection. The diagnostic
     /// coordinator only reports it; an isolated host may dispatch it internally.
     pub click: Option<ClickIntent>,
@@ -259,6 +262,7 @@ impl Session {
                 || old.padding != config.padding
                 || old.appearance != config.appearance
                 || old.offset != config.offset
+                || old.preview != config.preview
         });
         let mut changed = folder_changed;
         if folder_changed {
@@ -339,16 +343,27 @@ impl Session {
             redraw = true;
         }
         let mut click = None;
-        if !redraw && state.visible {
+        if state.visible {
             if let Some(receipt) = self.probe.poll_input(g, NATIVE_TIMEOUT)? {
                 if receipt.interacted {
                     self.selection.clear();
                 }
-                if receipt.redraw {
+                if receipt.dismissed && !config.preview {
+                    self.hide_host(cancelled.clone())?;
+                    return Ok(RefreshReceipt {
+                        state: self.probe.state(g, NATIVE_TIMEOUT)?,
+                        items: 0,
+                        scroll_row: 0,
+                        rendered: true,
+                        dismissed: true,
+                        click: None,
+                    });
+                }
+                if !redraw && receipt.redraw {
                     self.scroll = receipt.scroll_row;
                     self.hover = receipt.hover;
                     redraw = true;
-                } else if !receipt.overflowed {
+                } else if !redraw && !receipt.overflowed && !config.preview {
                     click = receipt
                         .clicked
                         .and_then(|index| self.selection.issue(monitor, receipt.frame, index));
@@ -398,10 +413,15 @@ impl Session {
                         visible: true,
                         animated: config.animations
                             && explicit
+                            && !config.preview
                             && config.request_focus
                             && !was_visible,
-                        request_focus: explicit && config.request_focus && !was_visible,
+                        request_focus: explicit
+                            && !config.preview
+                            && config.request_focus
+                            && !was_visible,
                         center_cursor: config.center_cursor
+                            && !config.preview
                             && explicit
                             && config.request_focus
                             && !was_visible,
@@ -420,6 +440,7 @@ impl Session {
             items: input.items,
             scroll_row: self.scroll,
             rendered: redraw,
+            dismissed: false,
             click,
         })
     }
@@ -428,7 +449,10 @@ impl Session {
         let Some(expires) = self.selection.consume_until(intent) else {
             return Ok(None);
         };
-        if !self.config.as_ref().is_some_and(|config| config.visible)
+        if !self
+            .config
+            .as_ref()
+            .is_some_and(|config| config.visible && !config.preview)
             || self.target != Some(intent.ticket)
         {
             return Ok(None);
@@ -929,6 +953,7 @@ mod tests {
             animations: false,
             center_cursor: false,
             request_focus: false,
+            preview: false,
         };
         let mut coordinator = RefreshCoordinator::new().unwrap();
         let g = coordinator.start().unwrap();

@@ -25,6 +25,7 @@ pub struct HostDock {
 struct HostState {
     controller: HostController,
     monitor_id: String,
+    preview: Option<DockSettings>,
 }
 impl HostDock {
     pub(crate) fn new() -> Result<Self, String> {
@@ -32,6 +33,7 @@ impl HostDock {
             state: Mutex::new(HostState {
                 controller: HostController::new_with_actions().map_err(|e| format!("{e:?}"))?,
                 monitor_id: "primary".into(),
+                preview: None,
             }),
             exiting: AtomicBool::new(false),
         })
@@ -67,11 +69,16 @@ impl HostDock {
         self.with(|state| state.show(app))
     }
     pub fn hide(&self) -> Result<(), String> {
-        self.with(|state| state.controller.close(false))
+        self.with(|state| {
+            state.preview = None;
+            state.controller.close(false)
+        })
     }
     pub fn toggle<R: Runtime>(&self, app: &AppHandle<R>) -> Result<(), String> {
         self.with(|state| {
-            if state.controller.visible()? {
+            if state.preview.is_some() {
+                state.show(app)
+            } else if state.controller.visible()? {
                 state.controller.close(false)
             } else {
                 state.show(app)
@@ -81,13 +88,49 @@ impl HostDock {
     pub fn visible(&self) -> Result<bool, String> {
         self.with(|state| state.controller.visible())
     }
+    /// Live settings preview from trusted Rust host code; no new IPC.
+    /// Preview uses the same owner but cannot activate items or claim focus.
+    pub fn preview<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        settings: DockSettings,
+    ) -> Result<(), String> {
+        self.with(|state| {
+            if state.preview.is_none() {
+                state.controller.close(false)?;
+            }
+            let point = monitor_point(app, &state.monitor_id)?;
+            state
+                .controller
+                .apply(host_config(settings.clone(), point, true)?)?;
+            state.preview = Some(settings);
+            Ok(())
+        })
+    }
+
+    /// Closing preferences removes their preview, never a regular Dock.
+    pub fn end_preview(&self) -> Result<(), String> {
+        self.with(|state| {
+            if state.preview.is_some() {
+                state.preview = None;
+                state.controller.close(false)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_monitor<R: Runtime>(&self, app: &AppHandle<R>, id: String) -> Result<(), String> {
         self.with(|state| {
             let point = monitor_point(app, &id)?;
             if state.controller.visible()? {
-                state
-                    .controller
-                    .apply(refresh_config(&settings::load()?, Some(point), true)?)?;
+                state.controller.apply(host_config(
+                    match &state.preview {
+                        Some(settings) => settings.clone(),
+                        None => settings::load()?,
+                    },
+                    point,
+                    state.preview.is_some(),
+                )?)?;
             }
             state.monitor_id = id;
             Ok(())
@@ -111,14 +154,19 @@ impl HostDock {
             if visible {
                 let refresh = (|| {
                     let point = monitor_point(app, &state.monitor_id)?;
-                    state
-                        .controller
-                        .apply(refresh_config(&config, Some(point), true)?)
+                    state.controller.apply(host_config(
+                        config.clone(),
+                        point,
+                        state.preview.is_some(),
+                    )?)
                 })();
                 if refresh.is_err() {
                     let _ = state.controller.close(false);
                 }
                 refresh?;
+                if state.preview.is_some() {
+                    state.preview = Some(config);
+                }
             }
             Ok(())
         })
@@ -142,8 +190,12 @@ impl HostDock {
 impl HostState {
     fn show<R: Runtime>(&mut self, app: &AppHandle<R>) -> Result<(), String> {
         let result = (|| {
+            if self.preview.is_some() {
+                self.preview = None;
+                self.controller.close(false)?;
+            }
             let point = monitor_point(app, &self.monitor_id)?;
-            let mut config = refresh_config(&settings::load()?, Some(point), true)?;
+            let mut config = host_config(settings::load()?, point, false)?;
             // Only a deliberate host show/toggle requests normal foreground
             // activation. Settings changes and automatic refresh cannot.
             config.request_focus = true;
@@ -154,6 +206,57 @@ impl HostState {
         }
         result
     }
+}
+
+/// Resolve an absent or removed saved folder through the Windows known-folder
+/// contract. Never invent a profile directory or persist a fallback choice.
+fn desktop_folder() -> Result<String, String> {
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT},
+    };
+    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) }
+        .map_err(|e| e.to_string())?;
+    let value = unsafe { path.to_string() }.map_err(|e| e.to_string());
+    unsafe { CoTaskMemFree(Some(path.0.cast())) };
+    value
+}
+
+fn effective_folder(
+    saved: &str,
+    fallback: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    if saved.contains('\0') || saved.encode_utf16().count() > 1023 {
+        return Err("Invalid folder path".into());
+    }
+    if !saved.is_empty() {
+        match std::fs::metadata(saved) {
+            Ok(meta) if meta.is_dir() => return Ok(saved.to_owned()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Saved Dock folder unavailable: {error}")),
+        }
+    }
+    let folder = fallback()?;
+    if folder.is_empty()
+        || folder.contains('\0')
+        || folder.encode_utf16().count() > 1023
+        || !std::fs::metadata(&folder).is_ok_and(|meta| meta.is_dir())
+    {
+        return Err("Windows Desktop folder is unavailable".into());
+    }
+    Ok(folder)
+}
+
+fn host_config(
+    mut settings: DockSettings,
+    point: (i32, i32),
+    preview: bool,
+) -> Result<crate::rust_backend::refresh::RefreshConfig, String> {
+    settings.folder = effective_folder(&settings.folder, desktop_folder)?;
+    let mut config = refresh_config(&settings, Some(point), true)?;
+    config.preview = preview;
+    Ok(config)
 }
 
 /// Preserve the deployed monitor ID format (primary or x:y:width:height).
@@ -170,7 +273,8 @@ fn monitor_point<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(i32, i32),
     let monitor = if id.is_empty() || id == "primary" {
         primary()?
     } else {
-        app.available_monitors()
+        let selected = app
+            .available_monitors()
             .map_err(|e| e.to_string())?
             .into_iter()
             .find(|monitor| {
@@ -180,8 +284,11 @@ fn monitor_point<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(i32, i32),
                     "{}:{}:{}:{}",
                     position.x, position.y, size.width, size.height
                 ) == id
-            })
-            .ok_or_else(|| "Selected monitor is unavailable".to_string())?
+            });
+        match selected {
+            Some(monitor) => monitor,
+            None => primary()?,
+        }
     };
     let position = monitor.position();
     let size = monitor.size();
@@ -281,4 +388,30 @@ fn get_settings() -> Result<DockSettings, String> {
 #[tauri::command]
 async fn set_settings<R: Runtime>(app: AppHandle<R>, settings: DockSettings) -> Result<(), String> {
     operation(app, move |state, app| state.set_settings(app, settings)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_folder_uses_only_valid_supplied_fallback() {
+        let path = std::env::temp_dir();
+        let fallback = path.to_str().unwrap();
+        assert_eq!(
+            effective_folder(fallback, || panic!("existing folder")).unwrap(),
+            fallback
+        );
+        assert_eq!(
+            effective_folder("", || Ok(fallback.into())).unwrap(),
+            fallback
+        );
+        let missing = path.join(format!("dock-absent-fixture-{}", std::process::id()));
+        assert!(!missing.exists());
+        assert_eq!(
+            effective_folder(missing.to_str().unwrap(), || Ok(fallback.into())).unwrap(),
+            fallback
+        );
+        assert!(effective_folder("bad\0path", || panic!("invalid path")).is_err());
+        assert!(effective_folder("", || Ok(missing.to_string_lossy().into_owned())).is_err());
+    }
 }

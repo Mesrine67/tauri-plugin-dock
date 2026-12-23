@@ -10,6 +10,7 @@ const WHEEL_DELTA: i32 = 120;
 pub enum InputEvent {
     Move(i32, i32),
     Leave,
+    Dismiss,
     Down(i32, i32),
     Up(i32, i32),
     Wheel { x: i32, y: i32, delta: i16 },
@@ -56,6 +57,7 @@ pub struct ViewportReceipt {
     pub scroll_row: usize,
     pub hover: Option<usize>,
     pub clicked: Option<usize>,
+    pub dismissed: bool,
     pub redraw: bool,
     pub overflowed: bool,
     pub interacted: bool,
@@ -128,10 +130,16 @@ impl Viewport {
             self.reset();
         }
         let mut clicked = None;
+        let mut dismissed = false;
         while let Some(event) = queue.events.pop_front() {
             match event {
                 InputEvent::Move(x, y) => {
                     self.pointer = Some((x, y));
+                }
+                InputEvent::Dismiss => {
+                    dismissed = true;
+                    clicked = None;
+                    self.reset();
                 }
                 InputEvent::Leave => {
                     self.pointer = None;
@@ -173,13 +181,17 @@ impl Viewport {
             }
         }
         queue.clear();
+        if dismissed {
+            self.reset();
+        }
         let layout = self.layout.as_ref().unwrap();
         let hover = self.pointer.and_then(|(x, y)| self.hit(x, y));
         Some(ViewportReceipt {
             frame: self.frame,
             scroll_row: self.row,
             hover,
-            clicked,
+            clicked: if dismissed { None } else { clicked },
+            dismissed,
             redraw: self.row != layout.scroll_row || hover != self.rendered_hover,
             overflowed,
             interacted,
@@ -246,6 +258,25 @@ mod tests {
             delta: i16::MAX,
         });
         assert_eq!(v.drain(&mut q).unwrap().scroll_row, 0);
+    }
+    #[test]
+    fn dismissal_revokes_clicks_before_and_after_the_event() {
+        let mut v = Viewport::default();
+        let mut q = InputQueue::default();
+        let l = layout(0);
+        let (x, y) = position(&l, 0);
+        v.install(l, None).unwrap();
+        q.push(InputEvent::Down(x, y));
+        q.push(InputEvent::Up(x, y));
+        q.push(InputEvent::Dismiss);
+        q.push(InputEvent::Down(x, y));
+        q.push(InputEvent::Up(x, y));
+        q.push(InputEvent::Down(x, y));
+        let result = v.drain(&mut q).unwrap();
+        assert!(result.dismissed && result.interacted);
+        assert_eq!(result.clicked, None);
+        q.push(InputEvent::Up(x, y));
+        assert_eq!(v.drain(&mut q).unwrap().clicked, None);
     }
     #[test]
     fn coalescing_overflow_leave_and_frame_changes_never_invent_clicks() {
