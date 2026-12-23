@@ -24,6 +24,9 @@ windows-sys = { version = "=0.61.2", optional = true, features = ["Win32_Foundat
 
 windows = { version = "=0.62.2", optional = true, features = ["Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Imaging", "Win32_Graphics_DirectWrite", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+[dev-dependencies]
+tauri = { version = "2", default-features = false, features = ["test"] }
+
 [build-dependencies]
 tauri-plugin = { version = "2", features = ["build"] }
 cc = "1"

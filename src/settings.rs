@@ -84,7 +84,7 @@ pub fn load() -> Result<DockSettings, String> {
 }
 
 #[cfg(windows)]
-pub fn save(config: DockSettings) -> Result<(), String> {
+pub fn save_registry(config: DockSettings) -> Result<(), String> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     config.validate()?;
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
@@ -104,6 +104,12 @@ pub fn save(config: DockSettings) -> Result<(), String> {
     write("CenterCursor", config.center_cursor.into())?;
     write("OffsetX", config.offset_x as u32)?;
     write("OffsetY", config.offset_y as u32)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn save(config: DockSettings) -> Result<(), String> {
+    save_registry(config)?;
     crate::native::reload()
 }
 

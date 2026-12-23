@@ -1,5 +1,7 @@
 //! Native Windows Dock plugin for Tauri 2.
 mod commands;
+#[cfg(all(windows, feature = "rust-native-d2d"))]
+mod experimental_host;
 #[cfg(windows)]
 mod native;
 mod settings;
@@ -19,6 +21,7 @@ pub mod api {
     /// startup hook or production backend switch is installed by this module.
     #[cfg(all(windows, feature = "rust-native-d2d"))]
     pub mod experimental {
+        pub use crate::experimental_host::HostDock;
         use crate::rust_backend::paint::{Appearance, Backdrop};
         pub use crate::rust_backend::refresh::{
             ClickIntent, PendingRefresh, PendingSelection, RefreshConfig, RefreshCoordinator,
@@ -155,6 +158,36 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             }
             #[cfg(not(windows))]
             let _ = event;
+        })
+        .build()
+}
+
+/// Explicit compile-time feature + per-plugin instance opt-in. The existing
+/// init() remains C++; never install both variants in the same app.
+#[cfg(all(windows, feature = "rust-native-d2d"))]
+pub fn init_experimental<R: Runtime>() -> TauriPlugin<R> {
+    use tauri::Manager;
+    Builder::new("dock")
+        .setup(|app, _| experimental_host::setup(app))
+        .invoke_handler(tauri::generate_handler![
+            experimental_host::show,
+            experimental_host::hide,
+            experimental_host::toggle,
+            experimental_host::close,
+            experimental_host::open_settings,
+            experimental_host::set_monitor,
+            experimental_host::get_status,
+            experimental_host::get_settings,
+            experimental_host::set_settings,
+        ])
+        .on_event(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app.try_state::<experimental_host::HostDock>() {
+                    if let Err(error) = state.shutdown() {
+                        eprintln!("{error}");
+                    }
+                }
+            }
         })
         .build()
 }

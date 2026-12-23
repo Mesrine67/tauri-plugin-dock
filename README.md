@@ -40,4 +40,4 @@ Run `./tests/test-native-bridge.ps1` on Windows with MSVC to test a synthetic hi
 
 ## Experimental Rust migration
 
-See [RUST-BACKEND.md](docs/RUST-BACKEND.md). The experimental features expose pure Rust layout/lifecycle, bounded workers, native Windows folder/Shell and hidden-window probes, and a Direct2D/DirectWrite/WIC renderer. They do not switch the active C++ renderer. Enable `rust-native-d2d` for the integrated native tests.
+See [RUST-BACKEND.md](docs/RUST-BACKEND.md). The experimental features expose pure Rust layout/lifecycle, bounded workers, native Windows folder/Shell and hidden-window probes, and a Direct2D/DirectWrite/WIC renderer. Enabling the feature alone does not switch the active C++ renderer. Enable `rust-native-d2d` for integrated native tests. An isolated test host may explicitly use `init_experimental()` instead of `init()` (never both); see the migration document for limitations and remaining gates.
