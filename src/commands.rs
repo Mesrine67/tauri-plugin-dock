@@ -1,3 +1,5 @@
+//! Fallback commands preserve the deployed ACL names on unsupported targets.
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 use crate::settings::DockSettings;
 use serde::Serialize;
 
@@ -8,123 +10,66 @@ pub struct DockStatus {
     pub supported: bool,
 }
 
-#[cfg(not(windows))]
-fn unavailable() -> Result<(), String> {
-    Err("Dock currently supports Windows 10/11 only".to_string())
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
+fn unavailable<T>() -> Result<T, String> {
+    Err("Dock requires the Windows Rust native renderer".into())
 }
 
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 #[tauri::command]
 pub fn show() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        return crate::native::show();
-    }
-    #[cfg(not(windows))]
-    {
-        unavailable()
-    }
+    unavailable()
 }
+
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 #[tauri::command]
 pub fn hide() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        return crate::native::hide();
-    }
-    #[cfg(not(windows))]
-    {
-        unavailable()
-    }
+    unavailable()
 }
+
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 #[tauri::command]
 pub fn toggle() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        return crate::native::toggle();
-    }
-    #[cfg(not(windows))]
-    {
-        unavailable()
-    }
+    unavailable()
 }
+
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 #[tauri::command]
 pub fn close() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        return crate::native::close();
-    }
-    #[cfg(not(windows))]
-    {
-        unavailable()
-    }
+    unavailable()
 }
+
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 #[tauri::command]
 pub fn open_settings() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        return crate::native::open_settings();
-    }
-    #[cfg(not(windows))]
-    {
-        unavailable()
-    }
+    unavailable()
 }
+
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 #[tauri::command]
 pub async fn set_monitor(monitor_id: String) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        return tauri::async_runtime::spawn_blocking(move || {
-            crate::native::set_monitor(&monitor_id)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = monitor_id;
-        unavailable()
-    }
+    let _ = monitor_id;
+    unavailable()
 }
+
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 #[tauri::command]
 pub fn get_settings() -> Result<DockSettings, String> {
-    #[cfg(windows)]
-    {
-        return crate::settings::load();
-    }
-    #[cfg(not(windows))]
-    {
-        unavailable()?;
-        unreachable!()
-    }
+    unavailable()
 }
 
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 #[tauri::command]
 pub async fn set_settings(settings: DockSettings) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        return tauri::async_runtime::spawn_blocking(move || crate::settings::save(settings))
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = settings;
-        unavailable()
-    }
+    let _ = settings;
+    unavailable()
 }
 
+#[cfg(not(all(windows, feature = "rust-native-d2d")))]
 #[tauri::command]
 pub fn get_status() -> DockStatus {
     DockStatus {
-        visible: {
-            #[cfg(windows)]
-            {
-                crate::native::is_visible()
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
-        },
-        supported: cfg!(windows),
+        visible: false,
+        supported: false,
     }
 }

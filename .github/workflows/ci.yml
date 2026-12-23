@@ -13,13 +13,21 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check plugin crate (MSVC + C++ native engine)
-        run: cargo check --all-targets
-      - name: Verify native linking
-        run: cargo test --lib
-      - name: Test bounded native bridge lifecycle
+      - name: Ensure the plugin no longer contains or builds a C++ engine
         shell: pwsh
-        run: ./tests/test-native-bridge.ps1
+        run: |
+          $legacy = @(git ls-files -- '*.cpp' '*.cxx' '*.cc' '*.h' 'native/*' 'src/native.rs')
+          if ($legacy.Count) { throw "Legacy native files remain: $legacy" }
+          $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          $plugin = $metadata.packages | Where-Object name -eq 'tauri-plugin-dock'
+          if ($plugin.dependencies.name -contains 'cc') { throw 'Legacy C++ build dependency remains' }
+          if (Select-String -Quiet -Path build.rs -Pattern 'cc::Build|native_bridge|\.cpp') { throw 'Legacy C++ build invocation remains' }
+      - name: Check ordinary Rust plugin
+        run: cargo check --all-targets
+      - name: Test native Rust renderer and default managed Tauri IPC
+        run: cargo test --lib --test managed_host -- --test-threads=1
+      - name: Check explicitly disabled renderer build
+        run: cargo check --no-default-features --all-targets
   typescript:
     runs-on: ubuntu-latest
     steps:

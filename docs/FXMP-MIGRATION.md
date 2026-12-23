@@ -1,10 +1,10 @@
-﻿# Migration of FXMP OS Dock into a Tauri 2 plugin
+# Migration of FXMP OS Dock into a Tauri 2 plugin
 
 ## Current behavior
 
 FXMP OS currently bundles a separate native `dock.exe` and controls it with `--fxmp-*` command line arguments. The integrated fork additionally supports monitor selection and suppresses duplicate tray/hotkey behavior.
 
-The new plugin must be tested as an in-process replacement before removing the old executable.
+The plugin now contains one Rust-only in-process engine. FXMP OS must migrate its shortcut/tray callers and verify the host before retiring its deployed standalone executable.
 
 ## Native SettingsWindow.cpp field parity
 
@@ -18,7 +18,7 @@ The new plugin must be tested as an in-process replacement before removing the o
 
 ## Merge gates
 
-1. CI Rust and C++ compilation on MSVC, and TypeScript compilation.
+1. CI ordinary Rust compilation, no plugin C++ build or native sources, existing Tauri IPC and TypeScript compilation.
 2. Repeated start, show, hide, toggle, stop cycles without deadlock.
 3. Accurate input, cursor and focus behavior in front of running applications.
 4. Multiple displays at distinct DPI scales and disconnected-monitor fallback.
@@ -27,6 +27,10 @@ The new plugin must be tested as an in-process replacement before removing the o
 7. FXMP OS PR and Windows installer/updater verification.
 8. Remove original executable, CMake and resource declaration only when all gates are satisfied.
 
+## Rust host migration (FXMP OS #79)
+
+Replace old no-argument global functions with `api::managed(&app)?` and state methods. `set_monitor`, `show`, and `toggle` receive the app handle; `hide()` retires the owner. Keep the ordered shortcut worker; `is_hold_mode()` retains existing registry behavior. Run close on a blocking task, not the UI thread. The old native settings dialog is not available; use the existing host settings page and trusted Rust `preview(&app, settings)` / `end_preview()`. IPC names and capability files remain unchanged.
+
 ## Git branch tracking
 
-FXMP OS release/v0.0.44-tray-polish diverges (ahead 3, behind 15). release/v0.0.48 diverges (ahead 2, behind 11) and contains generated CMake artifacts. Do not merge either wholesale into main. Security issue #7 (vulnerable Linux GLib) is independent and remains open.
+FXMP OS release/v0.0.44-tray-polish diverges (ahead 3, behind 15). release/v0.0.48 diverges (ahead 2, behind 11) and contains generated CMake artifacts. Do not merge either wholesale into main.
