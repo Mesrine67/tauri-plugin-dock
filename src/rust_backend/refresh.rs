@@ -304,7 +304,10 @@ impl Session {
             self.target = Some(prepared);
         }
         if changed {
-            self.model.refresh_with_cancel(&config.folder, &cancelled)?;
+            self.model
+                .refresh_with_display_names(&config.folder, &cancelled, |path| {
+                    self.provider.display_name(path).ok()
+                })?;
             if self.dispatch_enabled {
                 // Unsupported/unidentifiable folders may remain displayable,
                 // but no file action is possible without a fresh snapshot.

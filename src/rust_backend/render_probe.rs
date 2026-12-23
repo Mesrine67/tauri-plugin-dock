@@ -152,8 +152,11 @@ pub fn prepare_snapshot(
             return Err(SnapshotError::Cancelled);
         }
         names.push(
-            provider
-                .display_name(path)
+            entry
+                .display_name()
+                .map(std::ffi::OsStr::to_owned)
+                .map(Ok)
+                .unwrap_or_else(|| provider.display_name(path))
                 .unwrap_or_else(|_| {
                     name_failures += 1;
                     entry.name().to_owned()

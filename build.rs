@@ -13,7 +13,7 @@ const COMMANDS: &[&str] = &[
 fn main() {
     tauri_plugin::Builder::new(COMMANDS).build();
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(feature = "rust-only")))]
     {
         let mut build = cc::Build::new();
         build

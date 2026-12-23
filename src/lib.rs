@@ -2,7 +2,7 @@
 mod commands;
 #[cfg(all(windows, feature = "rust-native-d2d"))]
 mod experimental_host;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "rust-only")))]
 mod native;
 mod settings;
 
@@ -116,8 +116,22 @@ pub mod api {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "rust-only")))]
     pub use crate::native::{close, hide, open_settings, set_monitor, show, toggle};
+    /// Rust-only host callers use the managed state instead of the legacy
+    /// global C++ bridge. These methods may wait; use a host blocking task.
+    #[cfg(all(windows, feature = "rust-only"))]
+    pub use experimental::HostDock;
+
+    #[cfg(all(windows, feature = "rust-only"))]
+    pub fn managed<R: tauri::Runtime>(
+        app: &tauri::AppHandle<R>,
+    ) -> Result<tauri::State<'_, HostDock>, String> {
+        use tauri::Manager;
+        app.try_state::<HostDock>()
+            .ok_or_else(|| "Dock is not initialized".to_string())
+    }
+
     #[cfg(windows)]
     pub fn is_hold_mode() -> bool {
         crate::settings::load()
@@ -142,6 +156,7 @@ pub mod api {
     }
 }
 
+#[cfg(not(all(windows, feature = "rust-only")))]
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("dock")
         .invoke_handler(tauri::generate_handler![
@@ -168,10 +183,21 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         .build()
 }
 
+/// Candidate Rust-only package uses the ordinary plugin entrypoint.
+#[cfg(all(windows, feature = "rust-only"))]
+pub fn init<R: Runtime>() -> TauriPlugin<R> {
+    rust_plugin()
+}
+
 /// Explicit compile-time feature + per-plugin instance opt-in. The existing
 /// init() remains C++; never install both variants in the same app.
 #[cfg(all(windows, feature = "rust-native-d2d"))]
 pub fn init_experimental<R: Runtime>() -> TauriPlugin<R> {
+    rust_plugin()
+}
+
+#[cfg(all(windows, feature = "rust-native-d2d"))]
+fn rust_plugin<R: Runtime>() -> TauriPlugin<R> {
     use tauri::Manager;
     Builder::new("dock")
         .setup(|app, _| experimental_host::setup(app))

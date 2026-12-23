@@ -320,6 +320,7 @@ pub(crate) fn setup<R: Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn std::e
     if app.try_state::<HostDock>().is_some() {
         return Err(io::Error::other("Experimental Dock already installed").into());
     }
+    #[cfg(not(feature = "rust-only"))]
     crate::native::shutdown().map_err(io::Error::other)?;
     if !app.manage(HostDock::new().map_err(io::Error::other)?) {
         return Err(io::Error::other("Experimental Dock already managed").into());

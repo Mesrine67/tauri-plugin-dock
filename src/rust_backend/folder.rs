@@ -2,8 +2,9 @@
 // Based on Dock by Dolu (https://github.com/DoluTattoo).
 //! Bounded folder snapshots and owned icon hand-off, not a Shell/COM provider.
 //!
-//! Names are raw filesystem leaf names and numeric ordering is an approximation
-//! of Explorer's locale-dependent StrCmpLogicalW. No links are opened recursively.
+//! Raw filesystem leaf names remain separate from optional Shell display names.
+//! Native host supplies Explorer names and compares by StrCmpLogicalW; the portable
+//! path uses a natural-order approximation. No links are opened recursively.
 //! The caller owns scheduling and any notification/watcher or icon provider.
 
 use super::layout::MAX_ITEMS;
@@ -73,6 +74,10 @@ pub struct FolderEntry {
     name: OsString,
     is_folder: bool,
     sort_key: String,
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    display_name: Option<OsString>,
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    shell_sort_key: Option<Vec<u16>>,
     icon: Option<IconPixels>,
 }
 
@@ -83,6 +88,11 @@ impl FolderEntry {
 
     pub fn name(&self) -> &OsStr {
         &self.name
+    }
+
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    pub(super) fn display_name(&self) -> Option<&OsStr> {
+        self.display_name.as_deref()
     }
 
     pub fn is_folder(&self) -> bool {
@@ -161,14 +171,34 @@ impl FolderModel {
     pub fn refresh_with_cancel(
         &mut self,
         folder: &Path,
+        cancelled: impl FnMut() -> bool,
+    ) -> io::Result<()> {
+        self.refresh_sorting(folder, cancelled, |_| None, false)
+    }
+
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    pub(super) fn refresh_with_display_names(
+        &mut self,
+        folder: &Path,
+        cancelled: impl FnMut() -> bool,
+        names: impl FnMut(&Path) -> Option<OsString>,
+    ) -> io::Result<()> {
+        self.refresh_sorting(folder, cancelled, names, true)
+    }
+
+    fn refresh_sorting(
+        &mut self,
+        folder: &Path,
         mut cancelled: impl FnMut() -> bool,
+        mut names: impl FnMut(&Path) -> Option<OsString>,
+        native_sort: bool,
     ) -> io::Result<()> {
         self.generation = self
             .generation
             .checked_add(1)
             .ok_or_else(|| io::Error::other("folder generation exhausted"))?;
         self.folder = Some(folder.to_owned());
-        let next = match scan_with_cancel(folder, &mut cancelled) {
+        let next = match scan_with_cancel(folder, &mut cancelled, &mut names, native_sort) {
             Ok(next) => next,
             Err(error) => {
                 self.entries.clear();
@@ -268,12 +298,14 @@ fn root_is_link(metadata: &fs::Metadata) -> bool {
 /// in ancestors of the explicit root remain possible.
 #[cfg(test)]
 fn scan(folder: &Path) -> io::Result<Vec<FolderEntry>> {
-    scan_with_cancel(folder, &mut || false)
+    scan_with_cancel(folder, &mut || false, &mut |_| None, false)
 }
 
 fn scan_with_cancel(
     folder: &Path,
     cancelled: &mut impl FnMut() -> bool,
+    names: &mut impl FnMut(&Path) -> Option<OsString>,
+    native_sort: bool,
 ) -> io::Result<Vec<FolderEntry>> {
     let check = |cancelled: &mut dyn FnMut() -> bool| {
         if cancelled() {
@@ -309,9 +341,31 @@ fn scan_with_cancel(
             continue;
         }
         let name = entry.file_name();
+        let path = entry.path();
+        #[cfg(all(windows, feature = "rust-native-d2d"))]
+        let (display_name, shell_sort_key) = {
+            use std::os::windows::ffi::OsStrExt;
+            let display_name = if native_sort { names(&path) } else { None };
+            check(cancelled)?;
+            let shell_sort_key = native_sort.then(|| {
+                display_name
+                    .as_deref()
+                    .unwrap_or(&name)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect()
+            });
+            (display_name, shell_sort_key)
+        };
+        #[cfg(not(all(windows, feature = "rust-native-d2d")))]
+        let _ = (&names, native_sort);
         let candidate = FolderEntry {
-            path: entry.path(),
+            path,
             sort_key: name.to_string_lossy().to_lowercase(),
+            #[cfg(all(windows, feature = "rust-native-d2d"))]
+            display_name,
+            #[cfg(all(windows, feature = "rust-native-d2d"))]
+            shell_sort_key,
             name,
             is_folder: metadata.is_dir(),
             icon: None,
@@ -333,7 +387,14 @@ fn scan_with_cancel(
 fn compare_entries(a: &FolderEntry, b: &FolderEntry) -> Ordering {
     b.is_folder
         .cmp(&a.is_folder)
-        .then_with(|| logical_cmp(a.sort_key.as_bytes(), b.sort_key.as_bytes()))
+        .then_with(|| {
+            #[cfg(all(windows, feature = "rust-native-d2d"))]
+            if let (Some(a), Some(b)) = (&a.shell_sort_key, &b.shell_sort_key) {
+                use windows::{core::PCWSTR, Win32::UI::Shell::StrCmpLogicalW};
+                return unsafe { StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.cmp(&0);
+            }
+            logical_cmp(a.sort_key.as_bytes(), b.sort_key.as_bytes())
+        })
         // Raw names provide deterministic ties, including non-Unicode names.
         .then_with(|| a.name.cmp(&b.name))
 }
@@ -422,6 +483,34 @@ mod tests {
 
     fn pixel(value: u8) -> IconPixels {
         IconPixels::new(1, 1, vec![value, value, value, 255]).unwrap()
+    }
+
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    #[test]
+    fn native_display_order_preserves_raw_leaf_identity() {
+        let fixture = Fixture::new();
+        fixture.file("a.txt");
+        fixture.file("z.txt");
+        fixture.dir("folder");
+        let mut model = FolderModel::default();
+        model
+            .refresh_with_display_names(
+                &fixture.0,
+                || false,
+                |path| match path.file_name().unwrap().to_str().unwrap() {
+                    "a.txt" => Some("Item 10".into()),
+                    "z.txt" => Some("Item 2".into()),
+                    _ => None,
+                },
+            )
+            .unwrap();
+        let names = model.entries().iter().map(|e| e.name()).collect::<Vec<_>>();
+        assert_eq!(names, ["folder", "z.txt", "a.txt"]);
+        assert_eq!(
+            model.entries()[1].display_name(),
+            Some(OsStr::new("Item 2"))
+        );
+        assert_eq!(model.entries()[1].path(), fixture.0.join("z.txt"));
     }
 
     #[test]

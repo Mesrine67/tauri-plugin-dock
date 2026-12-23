@@ -44,15 +44,16 @@ use windows_sys::Win32::{
         },
         Input::KeyboardAndMouse::{TrackMouseEvent, TME_CANCEL, TME_LEAVE, TRACKMOUSEEVENT},
         WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetForegroundWindow,
-            GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-            RegisterClassW, SetWindowLongPtrW, SetWindowPos, UnregisterClassW, UpdateLayeredWindow,
-            GWLP_USERDATA, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetCursorPos,
+            GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+            IsWindowVisible, LoadCursorW, RegisterClassW, SetCursor, SetWindowLongPtrW,
+            SetWindowPos, UnregisterClassW, UpdateLayeredWindow, GWLP_USERDATA, HTCLIENT,
+            IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, ULW_ALPHA, WM_CANCELMODE,
             WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN,
             WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
-            WM_SETTINGCHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_POPUP,
+            WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -216,12 +217,23 @@ fn monitor_work_area(monitor: HMONITOR) -> io::Result<ScreenRect> {
 struct InputSink {
     pending: RefCell<InputQueue>,
     tracking: Cell<bool>,
+    layout: RefCell<Option<Layout>>,
 }
 impl InputSink {
     fn push(&self, event: InputEvent) {
         if let Ok(mut queue) = self.pending.try_borrow_mut() {
             queue.push(event);
         }
+    }
+    fn invalidate_layout(&self) {
+        self.layout.borrow_mut().take();
+    }
+    fn hand_at(&self, x: i32, y: i32) -> bool {
+        self.layout.try_borrow().ok().is_some_and(|layout| {
+            layout
+                .as_ref()
+                .is_some_and(|layout| layout.hit_test(x, y).is_some())
+        })
     }
     fn clear(&self) {
         if let Ok(mut queue) = self.pending.try_borrow_mut() {
@@ -433,6 +445,7 @@ impl OwnedHiddenWindow {
         // An arbitrary hidden test raster must never be shown.
         self.surface.set(None);
         self.input.clear();
+        self.input.invalidate_layout();
         self.viewport.borrow_mut().invalidate();
         self.present_bgra(width, height, pixels, None)
     }
@@ -552,6 +565,7 @@ impl OwnedHiddenWindow {
         self.retained_dib.borrow_mut().take();
         #[cfg(feature = "rust-native-d2d")]
         self.backdrop_request.set(None);
+        self.input.invalidate_layout();
         self.viewport.borrow_mut().invalidate();
         unsafe { bump_revision(self.hwnd) };
         let monitor = match point {
@@ -609,6 +623,7 @@ impl OwnedHiddenWindow {
         .map_err(invalid)?;
         self.surface.set(None);
         self.input.clear();
+        self.input.invalidate_layout();
         self.viewport.borrow_mut().invalidate();
         if let Err(error) = self
             .present_bgra(width, height, pixels, Some(POINT { x, y }))
@@ -639,8 +654,10 @@ impl OwnedHiddenWindow {
         self.input.clear();
         self.viewport
             .borrow_mut()
-            .install(layout, rendered_hover)
-            .map_err(invalid)
+            .install(layout.clone(), rendered_hover)
+            .map_err(invalid)?;
+        *self.input.layout.borrow_mut() = Some(layout);
+        Ok(())
     }
 
     /// Returns only bounded index/viewport receipts for the currently visible
@@ -1118,6 +1135,20 @@ unsafe extern "system" fn hidden_window_proc(
     }
     if let Some(sink) = input_sink(hwnd) {
         match message {
+            WM_SETCURSOR
+                if (lparam as u16) as u32 == HTCLIENT && unsafe { IsWindowVisible(hwnd) } != 0 =>
+            {
+                let mut point = POINT { x: 0, y: 0 };
+                let is_hand = unsafe {
+                    GetCursorPos(&mut point) != 0 && ScreenToClient(hwnd, &mut point) != 0
+                } && sink.hand_at(point.x, point.y);
+                let cursor =
+                    unsafe { LoadCursorW(null_mut(), if is_hand { IDC_HAND } else { IDC_ARROW }) };
+                if !cursor.is_null() {
+                    unsafe { SetCursor(cursor) };
+                    return 1;
+                }
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = signed_pair(lparam);
                 sink.push(InputEvent::Move(x, y));
@@ -1164,6 +1195,7 @@ unsafe extern "system" fn hidden_window_proc(
         if let Some(sink) = input_sink(hwnd) {
             stop_tracking(hwnd, &sink);
             sink.clear();
+            sink.invalidate_layout();
         }
 
         // This is our private window. Do not retain or dereference the suggested
@@ -1480,6 +1512,8 @@ mod tests {
             )
             .unwrap();
         window.bind_input_layout(ticket, layout, None).unwrap();
+        assert!(window.input.hand_at(x, y));
+        assert!(!window.input.hand_at(-1, -1));
         assert!(window.poll_input().unwrap().is_none());
         window.set_visible(true).unwrap();
         unsafe {
@@ -1577,7 +1611,9 @@ mod tests {
                 &vec![0; (width * height * 4) as usize],
             )
             .unwrap();
+        assert!(!window.input.hand_at(x, y));
         window.bind_input_layout(ticket, next, None).unwrap();
+        assert!(window.input.hand_at(x, y));
         unsafe {
             SendMessageW(window.hwnd, WM_LBUTTONDOWN, 0, pack(x, y));
             SendMessageW(window.hwnd, WM_LBUTTONUP, 0, pack(x, y));

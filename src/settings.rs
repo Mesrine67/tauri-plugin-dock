@@ -107,7 +107,7 @@ pub fn save_registry(config: DockSettings) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "rust-only")))]
 pub fn save(config: DockSettings) -> Result<(), String> {
     save_registry(config)?;
     crate::native::reload()

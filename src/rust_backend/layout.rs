@@ -34,7 +34,7 @@ pub struct LayoutInput {
     pub work_height: u32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub columns: usize,
     pub rows: usize,

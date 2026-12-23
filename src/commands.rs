@@ -1,3 +1,4 @@
+#[cfg(not(all(windows, feature = "rust-only")))]
 use crate::settings::DockSettings;
 use serde::Serialize;
 
@@ -13,6 +14,7 @@ fn unavailable() -> Result<(), String> {
     Err("Dock currently supports Windows 10/11 only".to_string())
 }
 
+#[cfg(not(all(windows, feature = "rust-only")))]
 #[tauri::command]
 pub fn show() -> Result<(), String> {
     #[cfg(windows)]
@@ -24,6 +26,7 @@ pub fn show() -> Result<(), String> {
         unavailable()
     }
 }
+#[cfg(not(all(windows, feature = "rust-only")))]
 #[tauri::command]
 pub fn hide() -> Result<(), String> {
     #[cfg(windows)]
@@ -35,6 +38,7 @@ pub fn hide() -> Result<(), String> {
         unavailable()
     }
 }
+#[cfg(not(all(windows, feature = "rust-only")))]
 #[tauri::command]
 pub fn toggle() -> Result<(), String> {
     #[cfg(windows)]
@@ -46,6 +50,7 @@ pub fn toggle() -> Result<(), String> {
         unavailable()
     }
 }
+#[cfg(not(all(windows, feature = "rust-only")))]
 #[tauri::command]
 pub fn close() -> Result<(), String> {
     #[cfg(windows)]
@@ -57,6 +62,7 @@ pub fn close() -> Result<(), String> {
         unavailable()
     }
 }
+#[cfg(not(all(windows, feature = "rust-only")))]
 #[tauri::command]
 pub fn open_settings() -> Result<(), String> {
     #[cfg(windows)]
@@ -68,6 +74,7 @@ pub fn open_settings() -> Result<(), String> {
         unavailable()
     }
 }
+#[cfg(not(all(windows, feature = "rust-only")))]
 #[tauri::command]
 pub async fn set_monitor(monitor_id: String) -> Result<(), String> {
     #[cfg(windows)]
@@ -84,6 +91,7 @@ pub async fn set_monitor(monitor_id: String) -> Result<(), String> {
         unavailable()
     }
 }
+#[cfg(not(all(windows, feature = "rust-only")))]
 #[tauri::command]
 pub fn get_settings() -> Result<DockSettings, String> {
     #[cfg(windows)]
@@ -97,6 +105,7 @@ pub fn get_settings() -> Result<DockSettings, String> {
     }
 }
 
+#[cfg(not(all(windows, feature = "rust-only")))]
 #[tauri::command]
 pub async fn set_settings(settings: DockSettings) -> Result<(), String> {
     #[cfg(windows)]
@@ -112,6 +121,7 @@ pub async fn set_settings(settings: DockSettings) -> Result<(), String> {
     }
 }
 
+#[cfg(not(all(windows, feature = "rust-only")))]
 #[tauri::command]
 pub fn get_status() -> DockStatus {
     DockStatus {

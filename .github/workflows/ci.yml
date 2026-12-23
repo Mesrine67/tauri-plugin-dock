@@ -23,6 +23,8 @@ jobs:
         run: cargo test --lib --features rust-native-d2d -- --test-threads=1
       - name: Test opt-in Tauri host and existing IPC permissions
         run: cargo test --test experimental_host --features rust-native-d2d -- --test-threads=1
+      - name: Verify the candidate Rust-only package (ordinary init, no C++ bridge)
+        run: cargo test --features rust-only --lib --test experimental_host -- --test-threads=1
       - name: Test bounded native bridge lifecycle
         shell: pwsh
         run: ./tests/test-native-bridge.ps1

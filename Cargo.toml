@@ -11,6 +11,8 @@ exclude = ["/guest-js", "/package.json", "/tsconfig.json", "/examples"]
 
 [features]
 rust-backend-core = []
+# Candidate package with no native C++ build or FFI. Final default planned after CI and host qualification.
+rust-only = ["rust-native-d2d"]
 rust-native-window = ["rust-backend-core", "dep:windows-sys"]
 rust-native-d2d = ["rust-native-window", "dep:windows"]
 
