@@ -97,9 +97,25 @@ struct SelectionRequest {
 enum WindowAction {
     Prepare(Option<(i32, i32)>),
     SetVisible(bool),
+    #[cfg(feature = "rust-native-d2d")]
+    HostVisibility {
+        visible: bool,
+        animated: bool,
+        request_focus: bool,
+        center_cursor: bool,
+        owner_cancelled: Box<dyn Fn() -> bool + Send + Sync>,
+    },
     State,
     #[cfg(test)]
     TransparentFixture(MonitorTicket),
+}
+#[cfg(feature = "rust-native-d2d")]
+#[derive(Clone, Copy)]
+pub(super) struct HostVisibility {
+    pub(super) visible: bool,
+    pub(super) animated: bool,
+    pub(super) request_focus: bool,
+    pub(super) center_cursor: bool,
 }
 struct WindowRequest {
     action: WindowAction,
@@ -212,7 +228,12 @@ impl HiddenWindowProbe {
                     Request::Window(request) => {
                         let cancelled =
                             || stop.is_requested() || request.cancelled.load(Ordering::Acquire);
-                        let show = matches!(&request.action, WindowAction::SetVisible(true));
+                        let show = match &request.action {
+                            WindowAction::SetVisible(true) => true,
+                            #[cfg(feature = "rust-native-d2d")]
+                            WindowAction::HostVisibility { visible: true, .. } => true,
+                            _ => false,
+                        };
                         let result = (|| {
                             if cancelled() {
                                 return Err(WorkerError::Cancelled.into());
@@ -223,6 +244,24 @@ impl HiddenWindowProbe {
                                 }
                                 WindowAction::SetVisible(value) => {
                                     window.set_visible(value).map_err(ProbeError::Window)?
+                                }
+                                #[cfg(feature = "rust-native-d2d")]
+                                WindowAction::HostVisibility {
+                                    visible,
+                                    animated,
+                                    request_focus,
+                                    center_cursor,
+                                    owner_cancelled,
+                                } => {
+                                    window
+                                        .set_host_visibility(
+                                            visible,
+                                            animated,
+                                            request_focus,
+                                            center_cursor,
+                                            || cancelled() || owner_cancelled(),
+                                        )
+                                        .map_err(ProbeError::Window)?;
                                 }
                                 WindowAction::State => {}
                                 #[cfg(test)]
@@ -282,11 +321,18 @@ impl HiddenWindowProbe {
                             if let Some(target) = request.target {
                                 validate_target(window, target, request.input)?;
                             }
+                            let mut appearance = request.appearance;
+                            if request.target.is_some() {
+                                appearance.backdrop = window
+                                    .configure_backdrop(appearance.backdrop, appearance.rounded)
+                                    .map_err(ProbeError::Window)?
+                                    .effective();
+                            }
                             let raster = render_prepared(
                                 window.apartment(),
                                 &request.snapshot,
                                 request.input,
-                                request.appearance,
+                                appearance,
                                 request.hover,
                             )
                             .map_err(ProbeError::Render)?;
@@ -394,6 +440,28 @@ impl HiddenWindowProbe {
         Ok(self
             .window_command(generation, WindowAction::Prepare(point), timeout)?
             .monitor)
+    }
+
+    /// Explicit host transition; generic/native probe show remains nonactivating.
+    #[cfg(feature = "rust-native-d2d")]
+    pub(super) fn set_host_visibility(
+        &self,
+        generation: u64,
+        options: HostVisibility,
+        owner_cancelled: impl Fn() -> bool + Send + Sync + 'static,
+        timeout: Duration,
+    ) -> Result<WindowState, ProbeError> {
+        self.window_command(
+            generation,
+            WindowAction::HostVisibility {
+                visible: options.visible,
+                animated: options.animated,
+                request_focus: options.request_focus,
+                center_cursor: options.center_cursor,
+                owner_cancelled: Box::new(owner_cancelled),
+            },
+            timeout,
+        )
     }
 
     /// Show only a valid monitor-aware frame; hide never requires a frame.

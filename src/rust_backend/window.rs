@@ -2,6 +2,8 @@
 //! No process DPI changes, host/foreign HWND control or input hooks.
 use super::input::{InputEvent, InputQueue, Viewport, ViewportReceipt};
 use super::layout::{place_extent, Layout, Rect};
+#[cfg(feature = "rust-native-d2d")]
+use super::paint::{Backdrop, Fade};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
@@ -10,6 +12,17 @@ use std::num::NonZeroU32;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "rust-native-d2d")]
+use std::{thread, time::Duration};
+#[cfg(feature = "rust-native-d2d")]
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+};
+#[cfg(feature = "rust-native-d2d")]
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SetCursorPos, SetForegroundWindow, HWND_TOPMOST,
+};
 
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
@@ -143,6 +156,25 @@ pub struct MonitorTicket {
     revision: isize,
 }
 
+/// The OS may accept a documented DWM request without actually composing an
+/// acrylic material behind a layered HWND; visible parity still needs a recipe.
+#[cfg(feature = "rust-native-d2d")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackdropStatus {
+    Solid,
+    AcrylicDwmRequested,
+    SolidFallback,
+}
+#[cfg(feature = "rust-native-d2d")]
+impl BackdropStatus {
+    pub(super) fn effective(self) -> Backdrop {
+        match self {
+            Self::AcrylicDwmRequested => Backdrop::Acrylic,
+            Self::Solid | Self::SolidFallback => Backdrop::Solid,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WindowState {
     pub monitor: MonitorTicket,
@@ -150,6 +182,8 @@ pub struct WindowState {
     pub surface_ready: bool,
     pub visible: bool,
     pub foreground: bool,
+    #[cfg(feature = "rust-native-d2d")]
+    pub backdrop: BackdropStatus,
 }
 
 static NEXT_CLASS: AtomicU64 = AtomicU64::new(1);
@@ -249,6 +283,14 @@ pub struct OwnedHiddenWindow {
     owner_thread: u32,
     window_id: u64,
     surface: Cell<Option<MonitorTicket>>,
+    retained_dib: RefCell<Option<OwnedDib>>,
+    alpha: Cell<u8>,
+    #[cfg(feature = "rust-native-d2d")]
+    foreground_lease: Cell<Option<(HWND, u32, u32)>>,
+    #[cfg(feature = "rust-native-d2d")]
+    backdrop: Cell<BackdropStatus>,
+    #[cfg(feature = "rust-native-d2d")]
+    backdrop_request: Cell<Option<(Backdrop, bool)>>,
     input: Rc<InputSink>,
     viewport: RefCell<Viewport>,
     _apartment: StaApartment,
@@ -301,6 +343,14 @@ impl OwnedHiddenWindow {
             owner_thread,
             window_id: id,
             surface: Cell::new(None),
+            retained_dib: RefCell::new(None),
+            alpha: Cell::new(255),
+            #[cfg(feature = "rust-native-d2d")]
+            foreground_lease: Cell::new(None),
+            #[cfg(feature = "rust-native-d2d")]
+            backdrop: Cell::new(BackdropStatus::Solid),
+            #[cfg(feature = "rust-native-d2d")]
+            backdrop_request: Cell::new(None),
             input: Rc::new(InputSink::default()),
             viewport: RefCell::new(Viewport::default()),
             _apartment: apartment,
@@ -395,7 +445,13 @@ impl OwnedHiddenWindow {
     ) -> io::Result<()> {
         let size = checked_bgra_size(width, height, pixels)?;
         let dib = OwnedDib::create(size, pixels)?;
-        // Reconfirm identity and hidden state immediately before presentation.
+        self.present_dib(&dib, destination, self.alpha.get())?;
+        *self.retained_dib.borrow_mut() = Some(dib);
+        Ok(())
+    }
+
+    fn present_dib(&self, dib: &OwnedDib, destination: Option<POINT>, alpha: u8) -> io::Result<()> {
+        // Reconfirm identity immediately before presentation.
         if !self.owns_window() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -406,7 +462,7 @@ impl OwnedHiddenWindow {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         // SAFETY: hwnd belongs to this creator thread and private class.
@@ -419,7 +475,7 @@ impl OwnedHiddenWindow {
                 self.hwnd,
                 null_mut(),
                 destination.as_ref().map_or(null(), |p| p as *const POINT),
-                &size,
+                &dib.size,
                 dib.dc,
                 &src,
                 0,
@@ -492,6 +548,9 @@ impl OwnedHiddenWindow {
         }
         self.set_visible(false)?;
         self.surface.set(None);
+        self.retained_dib.borrow_mut().take();
+        #[cfg(feature = "rust-native-d2d")]
+        self.backdrop_request.set(None);
         self.viewport.borrow_mut().invalidate();
         unsafe { bump_revision(self.hwnd) };
         let monitor = match point {
@@ -636,11 +695,242 @@ impl OwnedHiddenWindow {
             surface_ready,
             visible: unsafe { IsWindowVisible(self.hwnd) } != 0,
             foreground: unsafe { GetForegroundWindow() } == self.hwnd,
+            #[cfg(feature = "rust-native-d2d")]
+            backdrop: self.backdrop.get(),
         })
+    }
+
+    /// Ask DWM for the documented transient-window material. If either the
+    /// material or requested corner policy is unsupported, use software solid
+    /// rendering and report the fallback instead of claiming native acrylic.
+    #[cfg(feature = "rust-native-d2d")]
+    pub(super) fn configure_backdrop(
+        &self,
+        desired: Backdrop,
+        rounded: bool,
+    ) -> io::Result<BackdropStatus> {
+        if !self.owns_window() {
+            return Err(invalid("window ownership changed"));
+        }
+        if self.backdrop_request.get() == Some((desired, rounded)) {
+            return Ok(self.backdrop.get());
+        }
+        let set = |attribute: u32, value: i32| unsafe {
+            DwmSetWindowAttribute(
+                self.hwnd,
+                attribute,
+                (&value as *const i32).cast(),
+                size_of::<i32>() as u32,
+            ) >= 0
+        };
+        let prior_material = self.backdrop.get() == BackdropStatus::AcrylicDwmRequested;
+        let material_applied = desired == Backdrop::Acrylic
+            && set(DWMWA_SYSTEMBACKDROP_TYPE as u32, DWMSBT_TRANSIENTWINDOW);
+        let status = if material_applied
+            && set(
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                if rounded {
+                    DWMWCP_ROUND
+                } else {
+                    DWMWCP_DONOTROUND
+                },
+            ) {
+            BackdropStatus::AcrylicDwmRequested
+        } else {
+            // Software raster owns the solid corners; disable DWM material
+            // and rounding whenever supported (older Windows can reject both).
+            let disabled = set(DWMWA_SYSTEMBACKDROP_TYPE as u32, DWMSBT_NONE);
+            let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE as u32, DWMWCP_DONOTROUND);
+            if !disabled && (prior_material || material_applied) {
+                return Err(io::Error::other(
+                    "DWM refused to disable the previous material",
+                ));
+            }
+            if desired == Backdrop::Acrylic {
+                BackdropStatus::SolidFallback
+            } else {
+                BackdropStatus::Solid
+            }
+        };
+        self.backdrop.set(status);
+        self.backdrop_request.set(Some((desired, rounded)));
+        Ok(status)
     }
 
     /// A show needs a valid monitor-aware surface. Hide is always available.
     pub fn set_visible(&self, visible: bool) -> io::Result<()> {
+        if visible {
+            // Existing probes retain immediate full-opacity, nonactivating semantics.
+            self.apply_alpha(255)?;
+        }
+        let result = self.set_visible_raw(visible);
+        if !visible {
+            self.alpha.set(255);
+        }
+        result
+    }
+
+    fn apply_alpha(&self, alpha: u8) -> io::Result<()> {
+        let ticket = self
+            .surface
+            .get()
+            .ok_or_else(|| invalid("no monitor-aware surface"))?;
+        self.validate_ticket(ticket)?;
+        let retained = self.retained_dib.borrow();
+        let dib = retained
+            .as_ref()
+            .ok_or_else(|| invalid("no retained raster"))?;
+        self.present_dib(dib, None, alpha)?;
+        self.alpha.set(alpha);
+        Ok(())
+    }
+
+    /// The experimental host may request a normal, OS-arbitrated foreground
+    /// change only on its explicit show command. Never attach input queues,
+    /// release a foreign cursor clip, or override Windows foreground policy.
+    #[cfg(feature = "rust-native-d2d")]
+    fn request_foreground(&self, center: bool) -> io::Result<bool> {
+        if !self.owns_window() || !self.state()?.visible {
+            return Ok(false);
+        }
+        let previous = unsafe { GetForegroundWindow() };
+        if previous != self.hwnd {
+            let mut process = 0;
+            let thread = unsafe { GetWindowThreadProcessId(previous, &mut process) };
+            if unsafe { SetForegroundWindow(self.hwnd) } == 0
+                || unsafe { GetForegroundWindow() } != self.hwnd
+            {
+                return Ok(false);
+            }
+            if !previous.is_null() && thread != 0 && process != 0 {
+                self.foreground_lease.set(Some((previous, thread, process)));
+            }
+        }
+        // Only center after the OS actually granted our window foreground.
+        // SetCursorPos may be constrained by the OS or existing game clip;
+        // never call ClipCursor to change another application's confinement.
+        if center {
+            let bounds = self.state()?.bounds;
+            let x = i64::from(bounds.left) + (i64::from(bounds.right) - i64::from(bounds.left)) / 2;
+            let y = i64::from(bounds.top) + (i64::from(bounds.bottom) - i64::from(bounds.top)) / 2;
+            if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
+                if unsafe { GetForegroundWindow() } == self.hwnd {
+                    let _ = unsafe { SetCursorPos(x, y) };
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(feature = "rust-native-d2d")]
+    fn restore_foreground(&self) {
+        let Some((previous, thread, process)) = self.foreground_lease.take() else {
+            return;
+        };
+        // If the user/another app has already changed focus, respect it.
+        if unsafe { GetForegroundWindow() } != self.hwnd {
+            return;
+        }
+        let mut current_process = 0;
+        if unsafe { GetWindowThreadProcessId(previous, &mut current_process) } == thread
+            && current_process == process
+        {
+            let _ = unsafe { SetForegroundWindow(previous) };
+        }
+    }
+
+    /// A finite owner-only alpha transition on a retained DIB, no rerender,
+    /// no external HWND manipulation during normal nonactivating refresh.
+    /// The caller checks cancellation between at most seven 8ms steps.
+    #[cfg(feature = "rust-native-d2d")]
+    pub(super) fn set_host_visibility(
+        &self,
+        visible: bool,
+        animated: bool,
+        request_focus: bool,
+        center_cursor: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let operation = || -> io::Result<()> {
+            let check = || {
+                if cancelled() {
+                    Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Dock visibility cancelled",
+                    ))
+                } else {
+                    Ok(())
+                }
+            };
+            check()?;
+            if !visible && unsafe { IsWindowVisible(self.hwnd) } == 0 {
+                return self.set_visible(false);
+            }
+            if visible && unsafe { IsWindowVisible(self.hwnd) } != 0 {
+                let ticket = self
+                    .surface
+                    .get()
+                    .ok_or_else(|| invalid("no monitor-aware surface"))?;
+                self.validate_ticket(ticket)?;
+                return Ok(());
+            }
+            let mut fade = Fade::default();
+            // The currently shown surface has fully settled. Interruptions
+            // below hide immediately, so no partial alpha survives a command.
+            fade.set_visible(!visible, false);
+            fade.set_visible(visible, animated);
+            if visible {
+                // Topmost without automatic activation; only this HWND.
+                if unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    )
+                } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                self.apply_alpha(fade.alpha_byte())?;
+                self.set_visible_raw(true)?;
+            } else {
+                // Do not admit any new click through a departing frame.
+                self.input.clear();
+                self.viewport.borrow_mut().reset();
+            }
+            while fade.is_animating() {
+                check()?;
+                thread::sleep(Duration::from_millis(8));
+                check()?;
+                fade.tick();
+                self.apply_alpha(fade.alpha_byte())?;
+            }
+            check()?;
+            if visible {
+                self.input.clear();
+                self.viewport.borrow_mut().reset();
+                check()?;
+                if request_focus {
+                    let _ = self.request_foreground(center_cursor)?;
+                }
+                check()?;
+            } else {
+                self.set_visible(false)?;
+            }
+            Ok(())
+        };
+        let result = operation();
+        if result.is_err() {
+            let _ = self.set_visible(false);
+        }
+        result
+    }
+
+    fn set_visible_raw(&self, visible: bool) -> io::Result<()> {
         if !self.owns_window() {
             return Err(invalid("window ownership changed"));
         }
@@ -655,6 +945,8 @@ impl OwnedHiddenWindow {
             }
         }
         if !visible {
+            #[cfg(feature = "rust-native-d2d")]
+            self.restore_foreground();
             stop_tracking(self.hwnd, &self.input);
             self.input.clear();
             self.viewport.borrow_mut().reset();
@@ -716,6 +1008,7 @@ fn checked_bgra_size(width: u32, height: u32, pixels: &[u8]) -> io::Result<SIZE>
 /// Private memory DC, DIB and the previous selected object. Every failed
 /// initialization stage and normal return releases exactly the owned resources.
 struct OwnedDib {
+    size: SIZE,
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
@@ -732,6 +1025,7 @@ impl OwnedDib {
             return Err(io::Error::last_os_error());
         }
         let mut dib = Self {
+            size,
             dc,
             bitmap: null_mut(),
             previous: null_mut(),
@@ -792,6 +1086,8 @@ impl Drop for OwnedHiddenWindow {
         debug_assert_eq!(self.owner_thread, unsafe { GetCurrentThreadId() });
         let _ = INPUT_SINKS.try_with(|map| map.borrow_mut().remove(&(self.hwnd as usize)));
         if self.owns_window() {
+            #[cfg(feature = "rust-native-d2d")]
+            self.restore_foreground();
             unsafe { DestroyWindow(self.hwnd) };
         }
         // Best effort on Drop, including failed CreateWindowExW. Windows
@@ -1290,6 +1586,65 @@ mod tests {
         assert_eq!(window.poll_input().unwrap().unwrap().hover, None);
         window.set_visible(false).unwrap();
         assert!(window.poll_input().unwrap().is_none());
+    }
+
+    #[cfg(feature = "rust-native-d2d")]
+    #[test]
+    fn owner_layered_fade_reuses_dib_and_dwm_request_never_activates_fixture() {
+        use std::{
+            cell::Cell,
+            time::{Duration, Instant},
+        };
+        let window =
+            OwnedHiddenWindow::create_per_monitor(StaApartment::initialize().unwrap()).unwrap();
+        let ticket = window.prepare_monitor(None).unwrap();
+        let requested = window.configure_backdrop(Backdrop::Acrylic, true).unwrap();
+        assert!(matches!(
+            requested,
+            BackdropStatus::AcrylicDwmRequested | BackdropStatus::SolidFallback
+        ));
+        assert_eq!(window.state().unwrap().backdrop, requested);
+        assert_eq!(
+            window.configure_backdrop(Backdrop::Solid, true).unwrap(),
+            BackdropStatus::Solid
+        );
+        // All actual show/hide calls use a completely transparent DIB and
+        // explicitly disable focus/cursor movement.
+        window
+            .present_monitor_bgra(ticket, (0, 0), 4, 4, &[0; 64])
+            .unwrap();
+        let original = window.retained_dib.borrow().as_ref().unwrap().bitmap;
+        let start = Instant::now();
+        window
+            .set_host_visibility(true, true, false, false, || false)
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(40));
+        let state = window.state().unwrap();
+        assert!(state.visible && !state.foreground);
+        assert_eq!(window.alpha.get(), 255);
+        assert_eq!(
+            window.retained_dib.borrow().as_ref().unwrap().bitmap,
+            original
+        );
+        window
+            .set_host_visibility(false, true, false, false, || false)
+            .unwrap();
+        assert!(!window.state().unwrap().visible);
+        assert_eq!(
+            window.retained_dib.borrow().as_ref().unwrap().bitmap,
+            original
+        );
+        let checks = Cell::new(0);
+        let result = window.set_host_visibility(true, true, false, false, || {
+            checks.set(checks.get() + 1);
+            checks.get() > 2
+        });
+        assert!(result.is_err());
+        assert!(!window.state().unwrap().visible);
+        assert_eq!(window.alpha.get(), 255);
+        window.set_visible(true).unwrap();
+        assert!(window.state().unwrap().visible && !window.state().unwrap().foreground);
+        window.set_visible(false).unwrap();
     }
 
     #[test]

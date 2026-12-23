@@ -207,7 +207,7 @@ impl<C> StopToken<C> {
 
     /// Keep a cancellable cross-worker request tied to the original owner.
     #[cfg(all(windows, feature = "rust-native-d2d"))]
-    pub(super) fn owned_cancel_check(&self) -> impl Fn() -> bool + Send + Sync + 'static
+    pub(super) fn owned_cancel_check(&self) -> impl Fn() -> bool + Clone + Send + Sync + 'static
     where
         C: Send + 'static,
     {

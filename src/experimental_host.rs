@@ -143,7 +143,10 @@ impl HostState {
     fn show<R: Runtime>(&mut self, app: &AppHandle<R>) -> Result<(), String> {
         let result = (|| {
             let point = monitor_point(app, &self.monitor_id)?;
-            let config = refresh_config(&settings::load()?, Some(point), true)?;
+            let mut config = refresh_config(&settings::load()?, Some(point), true)?;
+            // Only a deliberate host show/toggle requests normal foreground
+            // activation. Settings changes and automatic refresh cannot.
+            config.request_focus = true;
             self.controller.apply(config)
         })();
         if result.is_err() {

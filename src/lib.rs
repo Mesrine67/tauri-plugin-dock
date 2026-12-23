@@ -78,6 +78,9 @@ pub mod api {
                 monitor_point,
                 offset: (settings.offset_x, settings.offset_y),
                 visible,
+                animations: settings.animations,
+                center_cursor: settings.center_cursor,
+                request_focus: false,
             })
         }
 
@@ -103,6 +106,8 @@ pub mod api {
                 assert_eq!(config.appearance.opacity_percent, 77);
                 assert!(config.appearance.show_item_count);
                 assert_eq!(config.monitor_point, Some((-10, 11)));
+                assert!(config.animations && config.center_cursor);
+                assert!(!config.request_focus); // only explicit host show may opt in
                 assert!(!config.visible);
                 settings.opacity = 300;
                 assert!(refresh_config(&settings, None, true).is_err());

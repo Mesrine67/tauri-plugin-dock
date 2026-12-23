@@ -162,6 +162,39 @@ impl HostController {
     /// A timeout retains the previous generation and never starts a duplicate.
     pub fn close(&mut self, terminal: bool) -> Result<(), String> {
         self.terminal |= terminal;
+        let mut hide_error = None;
+        if !self.terminal && self.actions_enabled {
+            if let Some(g) = self.generation {
+                let deadline = Instant::now() + ACK;
+                let pending = loop {
+                    match self.coordinator.hide_host(g) {
+                        Ok(pending) => break Some(pending),
+                        Err(WorkerError::QueueFull) if Instant::now() < deadline => {
+                            thread::sleep(POLL)
+                        }
+                        Err(error) => {
+                            hide_error = Some(format!("{error:?}"));
+                            break None;
+                        }
+                    }
+                };
+                if let Some(mut pending) = pending {
+                    loop {
+                        if let Some(result) = pending.try_result() {
+                            if let Err(error) = result {
+                                hide_error = Some(format!("{error:?}"));
+                            }
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            hide_error = Some("Dock fade acknowledgement timed out".into());
+                            break;
+                        }
+                        thread::sleep(POLL);
+                    }
+                }
+            }
+        }
         if let Err(error) = self.coordinator.shutdown(self.terminal, ACK) {
             let error = format!("{error:?}");
             self.fault = Some(error.clone());
@@ -170,7 +203,7 @@ impl HostController {
         self.generation = None;
         self.last = None;
         self.fault = None;
-        Ok(())
+        hide_error.map_or(Ok(()), Err)
     }
 }
 
@@ -206,6 +239,9 @@ mod tests {
             monitor_point: None,
             offset: (0, 0),
             visible: false,
+            animations: true,
+            center_cursor: false,
+            request_focus: false,
         };
         assert!(!HostController::new().unwrap().actions_enabled);
         let mut host = HostController::new_with_actions().unwrap();

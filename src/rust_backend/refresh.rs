@@ -5,7 +5,9 @@ use super::{
     action::ActionSnapshot,
     folder::FolderModel,
     layout::{compute, LayoutInput},
-    native_probe::{GuardedSelection, HiddenWindowProbe, ProbeError, RenderPlan, RenderTarget},
+    native_probe::{
+        GuardedSelection, HiddenWindowProbe, HostVisibility, ProbeError, RenderPlan, RenderTarget,
+    },
     paint::Appearance,
     render_probe::{prepare_snapshot, PreparedSnapshot, SnapshotError},
     shell_icon::ShellIconProvider,
@@ -28,7 +30,8 @@ const NATIVE_TIMEOUT: Duration = Duration::from_secs(3);
 static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Only settings supported by the experimental raster path. Host shortcut,
-/// toggle semantics, cursor centering and animation stay with the host.
+/// toggle semantics stay with the host. Presentation settings are explicit;
+/// ordinary diagnostics do not request foreground or cursor movement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RefreshConfig {
     pub folder: PathBuf,
@@ -39,6 +42,9 @@ pub struct RefreshConfig {
     pub monitor_point: Option<(i32, i32)>,
     pub offset: (i32, i32),
     pub visible: bool,
+    pub animations: bool,
+    pub center_cursor: bool,
+    pub request_focus: bool,
 }
 
 #[derive(Debug)]
@@ -204,7 +210,8 @@ impl Session {
     fn refresh(
         &mut self,
         config: RefreshConfig,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Clone + Send + Sync + 'static,
+        explicit: bool,
     ) -> Result<RefreshReceipt, RefreshError> {
         let check = || -> Result<(), RefreshError> {
             if cancelled() {
@@ -216,11 +223,26 @@ impl Session {
         check()?;
         let g = self.generation;
         let mut state = self.probe.state(g, NATIVE_TIMEOUT)?;
+        let was_visible = state.visible;
         if !config.visible {
             self.selection.clear();
         }
         if !config.visible && state.visible {
-            state = self.probe.set_visible(g, false, NATIVE_TIMEOUT)?;
+            state = if self.dispatch_enabled {
+                self.probe.set_host_visibility(
+                    g,
+                    HostVisibility {
+                        visible: false,
+                        animated: config.animations,
+                        request_focus: false,
+                        center_cursor: false,
+                    },
+                    cancelled.clone(),
+                    NATIVE_TIMEOUT,
+                )?
+            } else {
+                self.probe.set_visible(g, false, NATIVE_TIMEOUT)?
+            };
         }
         let folder_changed = self.watcher.is_none()
             || self
@@ -259,7 +281,13 @@ impl Session {
             point_changed || self.target != Some(state.monitor) || !state.surface_ready;
         if display_changed || changed || styling_changed {
             self.selection.clear();
-            // Invalidate pending input before changing the underlying item order or placement.
+            self.scroll = 0;
+            self.hover = None;
+        }
+        if display_changed {
+            // Only a physical display change invalidates/reanchors the HWND.
+            // Folder/settings redraws invalidate the frame when presenting
+            // but must not hide and surrender foreground on every refresh.
             let prepared = self
                 .probe
                 .prepare_monitor(g, config.monitor_point, NATIVE_TIMEOUT)?;
@@ -270,8 +298,6 @@ impl Session {
                 ));
             }
             self.target = Some(prepared);
-            self.scroll = 0;
-            self.hover = None;
         }
         if changed {
             self.model.refresh_with_cancel(&config.folder, &cancelled)?;
@@ -363,7 +389,29 @@ impl Session {
             ));
         }
         if config.visible && !state.visible {
-            state = self.probe.set_visible(g, true, NATIVE_TIMEOUT)?;
+            state = if self.dispatch_enabled {
+                // A monitor/appearance recovery tick never reclaims focus or
+                // moves the pointer. Only an explicit first show may do so.
+                self.probe.set_host_visibility(
+                    g,
+                    HostVisibility {
+                        visible: true,
+                        animated: config.animations
+                            && explicit
+                            && config.request_focus
+                            && !was_visible,
+                        request_focus: explicit && config.request_focus && !was_visible,
+                        center_cursor: config.center_cursor
+                            && explicit
+                            && config.request_focus
+                            && !was_visible,
+                    },
+                    cancelled.clone(),
+                    NATIVE_TIMEOUT,
+                )?
+            } else {
+                self.probe.set_visible(g, true, NATIVE_TIMEOUT)?
+            };
         }
         check()?;
         self.config = Some(config);
@@ -447,6 +495,27 @@ impl Session {
         Ok((Instant::now() <= expires).then_some(selection))
     }
 
+    fn hide_host(
+        &mut self,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(), RefreshError> {
+        let animated = self.dispatch_enabled && self.config.as_ref().is_some_and(|c| c.animations);
+        self.selection.clear();
+        let hidden = self.probe.set_host_visibility(
+            self.generation,
+            HostVisibility {
+                visible: false,
+                animated,
+                request_focus: false,
+                center_cursor: false,
+            },
+            cancelled,
+            NATIVE_TIMEOUT,
+        );
+        self.fail_closed();
+        hidden.map(|_| ()).map_err(Into::into)
+    }
+
     fn dispatch_selection(
         &mut self,
         intent: ClickIntent,
@@ -514,6 +583,7 @@ impl Drop for Session {
 /// Manual or automatic idle ticks never queue snapshots or call the UI.
 pub type PendingRefresh = Pending<RefreshReceipt>;
 pub type PendingSelection = Pending<Option<ValidatedSelection>>;
+pub(super) type PendingHide = Pending<()>;
 pub struct Pending<T> {
     reply: Receiver<Result<T, RefreshError>>,
     cancelled: Arc<AtomicBool>,
@@ -551,6 +621,11 @@ enum Request {
     Validate {
         intent: ClickIntent,
         reply: mpsc::SyncSender<Result<Option<ValidatedSelection>, RefreshError>>,
+        cancelled: Arc<AtomicBool>,
+        _permit: Permit,
+    },
+    Hide {
+        reply: mpsc::SyncSender<Result<(), RefreshError>>,
         cancelled: Arc<AtomicBool>,
         _permit: Permit,
     },
@@ -614,10 +689,11 @@ impl RefreshCoordinator {
                     cancelled,
                     _permit,
                 } => {
-                    let cancelled = || cancelled.load(Ordering::Acquire) || stop.is_requested();
+                    let stop_check = stop.owned_cancel_check();
+                    let cancelled = move || cancelled.load(Ordering::Acquire) || stop_check();
                     // A host configuration supersedes previous automatic receipts.
                     *latest.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    let result = session.refresh(config, cancelled);
+                    let result = session.refresh(config, cancelled.clone(), true);
                     if result.is_err() || cancelled() {
                         session.fail_closed();
                     }
@@ -641,10 +717,22 @@ impl RefreshCoordinator {
                         }
                     }
                 }
+                Request::Hide {
+                    reply,
+                    cancelled,
+                    _permit,
+                } => {
+                    let stop_check = stop.owned_cancel_check();
+                    let cancelled = move || cancelled.load(Ordering::Acquire) || stop_check();
+                    *latest.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    let result = session.hide_host(cancelled);
+                    let _ = reply.try_send(result);
+                }
                 Request::Tick => {
                     if let Some(config) = session.config.clone() {
                         let result = (|| {
-                            let mut receipt = session.refresh(config, || stop.is_requested())?;
+                            let mut receipt =
+                                session.refresh(config, stop.owned_cancel_check(), false)?;
                             if dispatch {
                                 // Only an idle native tick may open an item.
                                 // Explicit config/status operations never launch.
@@ -750,6 +838,28 @@ impl RefreshCoordinator {
             finished: false,
         })
     }
+    pub(super) fn hide_host(&self, generation: u64) -> Result<PendingHide, WorkerError> {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| WorkerError::QueueFull)?;
+        let permit = Permit(Arc::clone(&self.busy));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.worker.try_send(
+            generation,
+            Request::Hide {
+                reply,
+                cancelled: Arc::clone(&cancelled),
+                _permit: permit,
+            },
+        )?;
+        Ok(Pending {
+            reply: receiver,
+            cancelled,
+            finished: false,
+        })
+    }
+
     pub fn shutdown(&mut self, terminal: bool, timeout: Duration) -> Result<(), WorkerError> {
         self.worker.shutdown(terminal, timeout)
     }
@@ -816,6 +926,9 @@ mod tests {
             monitor_point: None,
             offset: (0, 0),
             visible: false,
+            animations: false,
+            center_cursor: false,
+            request_focus: false,
         };
         let mut coordinator = RefreshCoordinator::new().unwrap();
         let g = coordinator.start().unwrap();
@@ -850,9 +963,9 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         };
         assert!(changed.rendered);
-        assert_ne!(first.state.monitor, changed.state.monitor);
-        // Same name and item count, but changed contents must invalidate the
-        // image snapshot rather than wait for a create/rename/delete.
+        assert_eq!(first.state.monitor, changed.state.monitor); // model changes replace a frame, not the monitor
+                                                                // Same name and item count, but changed contents must invalidate the
+                                                                // image snapshot rather than wait for a create/rename/delete.
         fs::write(folder.join("one.txt"), b"new in-place content").unwrap();
         let start = Instant::now();
         loop {
