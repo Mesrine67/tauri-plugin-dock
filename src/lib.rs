@@ -169,17 +169,7 @@ pub fn init_experimental<R: Runtime>() -> TauriPlugin<R> {
     use tauri::Manager;
     Builder::new("dock")
         .setup(|app, _| experimental_host::setup(app))
-        .invoke_handler(tauri::generate_handler![
-            experimental_host::show,
-            experimental_host::hide,
-            experimental_host::toggle,
-            experimental_host::close,
-            experimental_host::open_settings,
-            experimental_host::set_monitor,
-            experimental_host::get_status,
-            experimental_host::get_settings,
-            experimental_host::set_settings,
-        ])
+        .invoke_handler(experimental_host::invoke_handler::<R>())
         .on_event(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 if let Some(state) = app.try_state::<experimental_host::HostDock>() {

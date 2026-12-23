@@ -216,33 +216,52 @@ pub(crate) fn setup<R: Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+// Keep the wrappers private and expand their handler inside this module.
+// Public #[tauri::command] wrappers are exported as crate-root macros; names
+// such as __cmd__show otherwise collide with the legacy command module.
+// Preserve original Rust identifiers as well as IPC names: Tauri's optional
+// unused-command pruning matches identifiers against existing capability names.
+pub(crate) fn invoke_handler<R: Runtime>(
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        show,
+        hide,
+        toggle,
+        close,
+        open_settings,
+        set_monitor,
+        get_status,
+        get_settings,
+        set_settings,
+    ]
+}
 // The frontend invokes the same dock:* command names and generated ACLs.
 #[tauri::command]
-pub async fn show<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+async fn show<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     operation(app, |state, app| state.show(app)).await
 }
 #[tauri::command]
-pub async fn hide<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+async fn hide<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     operation(app, |state, _| state.hide()).await
 }
 #[tauri::command]
-pub async fn toggle<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+async fn toggle<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     operation(app, |state, app| state.toggle(app)).await
 }
 #[tauri::command]
-pub async fn close<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+async fn close<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     operation(app, |state, _| state.hide()).await
 }
 #[tauri::command]
-pub fn open_settings() -> Result<(), String> {
+fn open_settings() -> Result<(), String> {
     Err("Experimental Dock does not open the legacy native settings dialog; use the existing host settings page".into())
 }
 #[tauri::command]
-pub async fn set_monitor<R: Runtime>(app: AppHandle<R>, monitor_id: String) -> Result<(), String> {
+async fn set_monitor<R: Runtime>(app: AppHandle<R>, monitor_id: String) -> Result<(), String> {
     operation(app, move |state, app| state.set_monitor(app, monitor_id)).await
 }
 #[tauri::command]
-pub async fn get_status<R: Runtime>(app: AppHandle<R>) -> Result<DockStatus, String> {
+async fn get_status<R: Runtime>(app: AppHandle<R>) -> Result<DockStatus, String> {
     operation(app, |state, _| {
         Ok(DockStatus {
             visible: state.visible()?,
@@ -252,13 +271,10 @@ pub async fn get_status<R: Runtime>(app: AppHandle<R>) -> Result<DockStatus, Str
     .await
 }
 #[tauri::command]
-pub fn get_settings() -> Result<DockSettings, String> {
+fn get_settings() -> Result<DockSettings, String> {
     settings::load()
 }
 #[tauri::command]
-pub async fn set_settings<R: Runtime>(
-    app: AppHandle<R>,
-    settings: DockSettings,
-) -> Result<(), String> {
+async fn set_settings<R: Runtime>(app: AppHandle<R>, settings: DockSettings) -> Result<(), String> {
     operation(app, move |state, app| state.set_settings(app, settings)).await
 }
