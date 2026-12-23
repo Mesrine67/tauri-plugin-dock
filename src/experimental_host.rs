@@ -30,7 +30,7 @@ impl HostDock {
     pub(crate) fn new() -> Result<Self, String> {
         Ok(Self {
             state: Mutex::new(HostState {
-                controller: HostController::new().map_err(|e| format!("{e:?}"))?,
+                controller: HostController::new_with_actions().map_err(|e| format!("{e:?}"))?,
                 monitor_id: "primary".into(),
             }),
             exiting: AtomicBool::new(false),
@@ -58,7 +58,8 @@ impl HostDock {
         result
     }
     /// Rust-only diagnostic selection API for the host. Call off the UI thread;
-    /// does not accept or launch any path.
+    /// does not accept or launch any path. Real idle native clicks are
+    /// consumed by the private owner before diagnostics see them.
     pub fn take_selection(&self) -> Result<Option<ValidatedSelection>, String> {
         self.with(|state| state.controller.take_selection())
     }

@@ -1191,6 +1191,62 @@ mod tests {
         assert!(window.matches_input_frame(a.frame, 0).unwrap());
         assert!(!window.matches_input_frame(a.frame, 10).unwrap());
         assert!(!window.state().unwrap().foreground);
+        #[cfg(feature = "rust-native-d2d")]
+        {
+            use super::super::{
+                action::ActionSnapshot, folder::FolderModel, native_probe::GuardedSelection,
+            };
+            use std::{
+                fs,
+                path::PathBuf,
+                time::{Duration, Instant},
+            };
+            // This is a fully transparent private fixture: the real input
+            // message pair authorizes an inert dispatcher only, never Shell.
+            let folder =
+                std::env::temp_dir().join(format!("dock-guarded-click-{}", std::process::id()));
+            fs::create_dir(&folder).expect("isolated fixture");
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(folder.clone());
+            let expected = folder.join("example.txt");
+            fs::write(&expected, b"synthetic only").unwrap();
+            let mut model = FolderModel::default();
+            model.refresh(&folder).unwrap();
+            let snapshot = ActionSnapshot::capture(&model, || false).unwrap();
+            let guarded = |frame, expires| GuardedSelection {
+                target: snapshot.authorize(a.clicked.unwrap()).unwrap().unwrap(),
+                monitor: ticket,
+                frame,
+                index: a.clicked.unwrap(),
+                expires,
+            };
+            let now = Instant::now();
+            let live = now + Duration::from_secs(30);
+            assert!(!guarded(a.frame, now - Duration::from_secs(1))
+                .dispatch_if_current(&window, || false, |_| panic!("expired dispatch"))
+                .unwrap());
+            assert!(!guarded(a.frame.wrapping_add(1), live)
+                .dispatch_if_current(&window, || false, |_| panic!("stale frame dispatch"))
+                .unwrap());
+            assert!(!guarded(a.frame, live)
+                .dispatch_if_current(&window, || true, |_| panic!("cancelled dispatch"))
+                .unwrap());
+            assert!(guarded(a.frame, live)
+                .dispatch_if_current(
+                    &window,
+                    || false,
+                    |target| target.dispatch_with(|path| {
+                        assert_eq!(path, expected);
+                        Ok(())
+                    })
+                )
+                .unwrap());
+        }
         let mut screen = POINT { x, y };
         assert_ne!(unsafe { ClientToScreen(window.hwnd, &mut screen) }, 0);
         unsafe {

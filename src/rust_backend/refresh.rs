@@ -2,9 +2,10 @@
 //! Experimental host-driven refresh coordinator. The host submits one bounded
 //! tick off the UI thread; Shell work stays on the MTA, raster work on the STA.
 use super::{
+    action::ActionSnapshot,
     folder::FolderModel,
     layout::{compute, LayoutInput},
-    native_probe::{HiddenWindowProbe, ProbeError, RenderPlan, RenderTarget},
+    native_probe::{GuardedSelection, HiddenWindowProbe, ProbeError, RenderPlan, RenderTarget},
     paint::Appearance,
     render_probe::{prepare_snapshot, PreparedSnapshot, SnapshotError},
     shell_icon::ShellIconProvider,
@@ -27,7 +28,7 @@ const NATIVE_TIMEOUT: Duration = Duration::from_secs(3);
 static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Only settings supported by the experimental raster path. Host shortcut,
-/// toggle semantics, cursor centering, animation and Shell execution stay out.
+/// toggle semantics, cursor centering and animation stay with the host.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RefreshConfig {
     pub folder: PathBuf,
@@ -76,7 +77,8 @@ pub struct RefreshReceipt {
     pub items: usize,
     pub scroll_row: usize,
     pub rendered: bool,
-    /// An opaque, short-lived one-use item selection. It cannot launch files.
+    /// An opaque, short-lived one-use item selection. The diagnostic
+    /// coordinator only reports it; an isolated host may dispatch it internally.
     pub click: Option<ClickIntent>,
 }
 
@@ -113,10 +115,15 @@ impl SelectionGate {
     fn clear(&mut self) {
         self.pending = None;
     }
-    fn consume(&mut self, intent: ClickIntent) -> bool {
-        self.pending.take().is_some_and(|(issued, instant)| {
-            issued == intent && instant.elapsed() <= Duration::from_secs(1)
+    fn consume_until(&mut self, intent: ClickIntent) -> Option<Instant> {
+        self.pending.take().and_then(|(issued, instant)| {
+            let expires = instant + Duration::from_secs(1);
+            (issued == intent && Instant::now() <= expires).then_some(expires)
         })
+    }
+    #[cfg(test)]
+    fn consume(&mut self, intent: ClickIntent) -> bool {
+        self.consume_until(intent).is_some()
     }
 }
 struct SessionLease;
@@ -146,10 +153,12 @@ struct Session {
     scroll: usize,
     hover: Option<usize>,
     selection: SelectionGate,
+    actions: Option<ActionSnapshot>,
+    dispatch_enabled: bool,
     _lease: SessionLease,
 }
 impl Session {
-    fn new() -> Result<Self, RefreshError> {
+    fn new(dispatch_enabled: bool) -> Result<Self, RefreshError> {
         let lease = SessionLease::acquire()?;
         let provider = ShellIconProvider::new()?;
         let mut probe = HiddenWindowProbe::new(4)?;
@@ -170,12 +179,15 @@ impl Session {
             scroll: 0,
             hover: None,
             selection: SelectionGate::default(),
+            actions: None,
+            dispatch_enabled,
             _lease: lease,
         })
     }
 
     fn fail_closed(&mut self) {
         self.selection.clear();
+        self.actions = None;
         let _ = self
             .probe
             .set_visible(self.generation, false, NATIVE_TIMEOUT);
@@ -258,6 +270,11 @@ impl Session {
         }
         if changed {
             self.model.refresh_with_cancel(&config.folder, &cancelled)?;
+            if self.dispatch_enabled {
+                // Unsupported/unidentifiable folders may remain displayable,
+                // but no file action is possible without a fresh snapshot.
+                self.actions = ActionSnapshot::capture(&self.model, &cancelled).ok();
+            }
         }
         check()?;
         let monitor = state.monitor;
@@ -354,13 +371,10 @@ impl Session {
         })
     }
 
-    fn validate_selection(
-        &mut self,
-        intent: ClickIntent,
-    ) -> Result<Option<ValidatedSelection>, RefreshError> {
-        if !self.selection.consume(intent) {
+    fn validate_click(&mut self, intent: ClickIntent) -> Result<Option<Instant>, RefreshError> {
+        let Some(expires) = self.selection.consume_until(intent) else {
             return Ok(None);
-        }
+        };
         if !self.config.as_ref().is_some_and(|config| config.visible)
             || self.target != Some(intent.ticket)
         {
@@ -384,6 +398,16 @@ impl Session {
         )? {
             return Ok(None);
         }
+        Ok((Instant::now() <= expires).then_some(expires))
+    }
+
+    fn validate_selection(
+        &mut self,
+        intent: ClickIntent,
+    ) -> Result<Option<ValidatedSelection>, RefreshError> {
+        let Some(expires) = self.validate_click(intent)? else {
+            return Ok(None);
+        };
         let Some(entry) = self.model.entries().get(intent.index) else {
             return Ok(None);
         };
@@ -415,7 +439,55 @@ impl Session {
             self.config = desired;
             return Ok(None);
         }
-        Ok(Some(selection))
+        Ok((Instant::now() <= expires).then_some(selection))
+    }
+
+    fn dispatch_selection(
+        &mut self,
+        intent: ClickIntent,
+        owner_busy: Arc<AtomicBool>,
+        stopped: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<bool, RefreshError> {
+        let Some(expires) = self.validate_click(intent)? else {
+            return Ok(false);
+        };
+        // A separately submitted configuration wins over an idle click.
+        if stopped() || owner_busy.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let Some(snapshot) = self.actions.as_ref() else {
+            return Ok(false);
+        };
+        let target = match snapshot.authorize(intent.index) {
+            Ok(Some(target)) => target,
+            // A missing, moved, unsupported, or replaced item is rejected.
+            _ => return Ok(false),
+        };
+        if self.watcher.as_mut().unwrap().wait(Duration::ZERO)? != WatchEvent::Timeout {
+            let desired = self.config.clone();
+            self.fail_closed();
+            self.config = desired;
+            return Ok(false);
+        }
+        if stopped() || owner_busy.load(Ordering::Acquire) || Instant::now() > expires {
+            return Ok(false);
+        }
+        // Transfer owned no-delete-share handles, not a caller path. The STA
+        // rechecks the rendered frame/ticket and deadline at actual dispatch.
+        self.probe
+            .open_selection(
+                self.generation,
+                GuardedSelection {
+                    target,
+                    monitor: intent.ticket,
+                    frame: intent.frame,
+                    index: intent.index,
+                    expires,
+                },
+                move || stopped() || owner_busy.load(Ordering::Acquire),
+                NATIVE_TIMEOUT,
+            )
+            .map_err(RefreshError::Native)
     }
 }
 
@@ -500,22 +572,32 @@ impl RefreshCoordinator {
         })
     }
     pub fn start(&mut self) -> Result<u64, WorkerError> {
-        self.start_impl(None)
+        self.start_impl(None, false)
     }
     /// Explicit experiment: execute periodic ticks only after a successful
     /// configuration command. No host UI or registry change is implied.
     pub fn start_automatic(&mut self, interval: Duration) -> Result<u64, WorkerError> {
-        self.start_impl(Some(interval))
+        self.start_impl(Some(interval), false)
     }
-    fn start_impl(&mut self, interval: Option<Duration>) -> Result<u64, WorkerError> {
+    /// Only the opted-in host controller enables real native item actions;
+    /// generic/public probe coordinators remain inert.
+    pub(super) fn start_host_actions(&mut self, interval: Duration) -> Result<u64, WorkerError> {
+        self.start_impl(Some(interval), true)
+    }
+    fn start_impl(
+        &mut self,
+        interval: Option<Duration>,
+        dispatch: bool,
+    ) -> Result<u64, WorkerError> {
         use super::lifecycle::Phase;
         if let Phase::Running(g) | Phase::Starting(g) = self.worker.phase() {
             return Ok(g);
         }
         *self.latest.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let latest = Arc::clone(&self.latest);
-        let init = |_: &super::worker::StopToken<Request>| {
-            Session::new().map_err(|error| format!("{error:?}"))
+        let owner_busy = Arc::clone(&self.busy);
+        let init = move |_: &super::worker::StopToken<Request>| {
+            Session::new(dispatch).map_err(|error| format!("{error:?}"))
         };
         let handler = move |session: &mut Session,
                             request: Request,
@@ -556,7 +638,21 @@ impl RefreshCoordinator {
                 }
                 Request::Tick => {
                     if let Some(config) = session.config.clone() {
-                        let result = session.refresh(config, || stop.is_requested());
+                        let result = (|| {
+                            let mut receipt = session.refresh(config, || stop.is_requested())?;
+                            if dispatch {
+                                // Only an idle native tick may open an item.
+                                // Explicit config/status operations never launch.
+                                if let Some(intent) = receipt.click.take() {
+                                    session.dispatch_selection(
+                                        intent,
+                                        Arc::clone(&owner_busy),
+                                        stop.owned_cancel_check(),
+                                    )?;
+                                }
+                            }
+                            Ok(receipt)
+                        })();
                         if result.is_err() {
                             session.fail_closed();
                         }

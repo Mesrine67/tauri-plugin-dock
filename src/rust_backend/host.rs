@@ -21,15 +21,28 @@ pub struct HostController {
     last: Option<RefreshReceipt>,
     terminal: bool,
     fault: Option<String>,
+    actions_enabled: bool,
 }
 impl HostController {
+    /// Backward-compatible inert diagnostic controller.
     pub fn new() -> Result<Self, WorkerError> {
+        Self::new_impl(false)
+    }
+
+    /// Explicit Rust-host opt-in; the Tauri experimental factory uses this.
+    /// No IPC launch command is exposed.
+    pub fn new_with_actions() -> Result<Self, WorkerError> {
+        Self::new_impl(true)
+    }
+
+    fn new_impl(actions_enabled: bool) -> Result<Self, WorkerError> {
         Ok(Self {
             coordinator: RefreshCoordinator::new()?,
             generation: None,
             last: None,
             terminal: false,
             fault: None,
+            actions_enabled,
         })
     }
     fn generation(&mut self) -> Result<u64, String> {
@@ -39,10 +52,12 @@ impl HostController {
         if let Some(g) = self.generation {
             return Ok(g);
         }
-        let g = self
-            .coordinator
-            .start_automatic(TICK)
-            .map_err(|e| format!("{e:?}"))?;
+        let g = if self.actions_enabled {
+            self.coordinator.start_host_actions(TICK)
+        } else {
+            self.coordinator.start_automatic(TICK)
+        }
+        .map_err(|e| format!("{e:?}"))?;
         self.generation = Some(g);
         self.coordinator
             .wait_ready(g, ACK)
@@ -118,7 +133,8 @@ impl HostController {
         self.update()?;
         Ok(self.last.as_ref().is_some_and(|r| r.state.visible))
     }
-    /// Rust-only diagnostic selection path. No new IPC command or Shell execution.
+    /// Rust-only diagnostic selection path. Automatic native actions consume
+    /// their intents on the owner; no new IPC command is installed.
     pub fn take_selection(&mut self) -> Result<Option<ValidatedSelection>, String> {
         self.update()?;
         let Some(g) = self.generation else {
@@ -191,7 +207,9 @@ mod tests {
             offset: (0, 0),
             visible: false,
         };
-        let mut host = HostController::new().unwrap();
+        assert!(!HostController::new().unwrap().actions_enabled);
+        let mut host = HostController::new_with_actions().unwrap();
+        assert!(host.actions_enabled);
         assert!(!host.visible().unwrap());
         host.close(false).unwrap();
         assert!(host.generation.is_none());

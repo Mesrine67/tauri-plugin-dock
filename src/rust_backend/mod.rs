@@ -1,4 +1,6 @@
-//! Experimental pure-Rust Dock core. Not wired to the active renderer yet.
+//! Experimental pure-Rust Dock core; default renderer remains C++.
+#[cfg(all(windows, feature = "rust-native-d2d"))]
+mod action;
 #[cfg(all(windows, feature = "rust-native-d2d"))]
 pub mod d2d;
 pub mod folder;

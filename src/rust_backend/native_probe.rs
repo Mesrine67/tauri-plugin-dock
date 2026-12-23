@@ -5,6 +5,7 @@ use super::window::{MonitorTicket, OwnedHiddenWindow, StaApartment, WindowMetric
 use super::worker::{Worker, WorkerError};
 #[cfg(feature = "rust-native-d2d")]
 use super::{
+    action::ActionTarget,
     layout::{compute, LayoutInput},
     paint::Appearance,
     render_probe::{render_prepared, PreparedSnapshot, SnapshotError},
@@ -47,6 +48,50 @@ enum Request {
     },
     #[cfg(feature = "rust-native-d2d")]
     Render(Box<RenderRequest>),
+    #[cfg(feature = "rust-native-d2d")]
+    OpenSelection(SelectionRequest),
+}
+
+#[cfg(feature = "rust-native-d2d")]
+pub(super) struct GuardedSelection {
+    pub(super) target: ActionTarget,
+    pub(super) monitor: MonitorTicket,
+    pub(super) frame: u64,
+    pub(super) index: usize,
+    pub(super) expires: std::time::Instant,
+}
+
+#[cfg(feature = "rust-native-d2d")]
+impl GuardedSelection {
+    pub(super) fn dispatch_if_current(
+        self,
+        window: &OwnedHiddenWindow,
+        cancelled: impl Fn() -> bool,
+        dispatcher: impl FnOnce(ActionTarget) -> io::Result<()>,
+    ) -> Result<bool, ProbeError> {
+        let allowed = || !cancelled() && std::time::Instant::now() <= self.expires;
+        if !allowed()
+            || window.validate_ticket(self.monitor).is_err()
+            || !window
+                .matches_input_frame(self.frame, self.index)
+                .map_err(ProbeError::Window)?
+            || !allowed()
+        {
+            return Ok(false);
+        }
+        // The current frame and guarded model item have been revalidated
+        // on this COM STA immediately before the single dispatch.
+        dispatcher(self.target).map_err(ProbeError::Window)?;
+        Ok(true)
+    }
+}
+
+#[cfg(feature = "rust-native-d2d")]
+struct SelectionRequest {
+    selection: GuardedSelection,
+    cancelled: Arc<AtomicBool>,
+    owner_cancelled: Box<dyn Fn() -> bool + Send + Sync>,
+    reply: SyncSender<Result<bool, ProbeError>>,
 }
 
 enum WindowAction {
@@ -212,6 +257,19 @@ impl HiddenWindowProbe {
                                 let _ = reply.try_send(result);
                             }
                         }
+                    }
+                    #[cfg(feature = "rust-native-d2d")]
+                    Request::OpenSelection(request) => {
+                        let outcome = request.selection.dispatch_if_current(
+                            window,
+                            || {
+                                stop.is_requested()
+                                    || request.cancelled.load(Ordering::Acquire)
+                                    || (request.owner_cancelled)()
+                            },
+                            ActionTarget::shell_open,
+                        );
+                        let _ = request.reply.try_send(outcome);
                     }
                     #[cfg(feature = "rust-native-d2d")]
                     Request::Render(request) => {
@@ -484,6 +542,37 @@ impl HiddenWindowProbe {
             Err(RecvTimeoutError::Disconnected) => Err(ProbeError::ReplyDisconnected),
         }
     }
+    /// Private native launch path. No public/user-supplied path or verb.
+    /// The caller consumed a live click and owns a guarded folder item.
+    #[cfg(feature = "rust-native-d2d")]
+    pub(super) fn open_selection(
+        &self,
+        generation: u64,
+        selection: GuardedSelection,
+        owner_cancelled: impl Fn() -> bool + Send + Sync + 'static,
+        timeout: Duration,
+    ) -> Result<bool, ProbeError> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.worker.try_send(
+            generation,
+            Request::OpenSelection(SelectionRequest {
+                selection,
+                cancelled: Arc::clone(&cancelled),
+                owner_cancelled: Box::new(owner_cancelled),
+                reply,
+            }),
+        )?;
+        match receiver.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::Release);
+                Err(WorkerError::Timeout.into())
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(ProbeError::ReplyDisconnected),
+        }
+    }
+
     pub fn shutdown(&mut self, terminal: bool, timeout: Duration) -> Result<(), WorkerError> {
         self.worker.shutdown(terminal, timeout)
     }

@@ -204,6 +204,16 @@ impl<C> StopToken<C> {
     pub fn is_requested(&self) -> bool {
         lock(&self.mailbox.state).stop
     }
+
+    /// Keep a cancellable cross-worker request tied to the original owner.
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    pub(super) fn owned_cancel_check(&self) -> impl Fn() -> bool + Send + Sync + 'static
+    where
+        C: Send + 'static,
+    {
+        let mailbox = Arc::clone(&self.mailbox);
+        move || lock(&mailbox.state).stop
+    }
 }
 
 struct Owned<C> {
