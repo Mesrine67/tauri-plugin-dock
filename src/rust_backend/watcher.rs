@@ -26,6 +26,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
         FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     },
     System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
 };
@@ -87,19 +88,29 @@ impl FolderWatcher {
     /// directory and not itself a symlink or reparse point. This does not
     /// promise protection from races or reparse points in root ancestors.
     pub fn open(folder: &Path, stop: StopSignal) -> io::Result<Self> {
+        Self::open_impl(folder, stop, false)
+    }
+
+    /// The visual coordinator also invalidates thumbnails on content/size
+    /// notifications. Metadata changes of a direct child folder can therefore
+    /// produce conservative dirty signals; enumeration remains nonrecursive.
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    pub(super) fn open_visual(folder: &Path, stop: StopSignal) -> io::Result<Self> {
+        Self::open_impl(folder, stop, true)
+    }
+
+    fn open_impl(folder: &Path, stop: StopSignal, visual: bool) -> io::Result<Self> {
         let path = validated_path(folder)?;
         // The NUL-terminated path stays alive for the call. Watch only this
-        // directory's entries, with the same change filters as the legacy
-        // watcher. Windows reports a coalesced signal, not paths or buffers.
-        let handle = unsafe {
-            FindFirstChangeNotificationW(
-                path.as_ptr(),
-                0,
-                FILE_NOTIFY_CHANGE_FILE_NAME
-                    | FILE_NOTIFY_CHANGE_DIR_NAME
-                    | FILE_NOTIFY_CHANGE_ATTRIBUTES,
-            )
-        };
+        // directory's entries, never recursively. Windows reports a
+        // coalesced dirty signal, not paths or buffers.
+        let mut filters = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES;
+        if visual {
+            filters |= FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+        }
+        let handle = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 0, filters) };
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -232,6 +243,18 @@ mod tests {
             WatchEvent::Timeout
         );
         fs::write(fixture.0.join("direct"), []).unwrap();
+        assert_eq!(watcher.wait(WAIT).unwrap(), WatchEvent::Dirty);
+    }
+
+    #[cfg(feature = "rust-native-d2d")]
+    #[test]
+    fn watches_in_place_file_content_change() {
+        let fixture = Fixture::new();
+        let file = fixture.0.join("direct");
+        fs::write(&file, b"first").unwrap();
+        let mut watcher =
+            FolderWatcher::open_visual(&fixture.0, StopSignal::new().unwrap()).unwrap();
+        fs::write(&file, b"larger replacement content").unwrap();
         assert_eq!(watcher.wait(WAIT).unwrap(), WatchEvent::Dirty);
     }
 

@@ -5,7 +5,7 @@ use super::d2d::{render_commands, BgraBitmap, Color, Command, Raster, RasterErro
 use super::folder::FolderModel;
 use super::layout::LayoutInput;
 use super::paint::{frame, Appearance, Frame, Item};
-use super::shell_icon::ShellIconProvider;
+use super::shell_icon::{ImageKind, ShellIconProvider};
 use super::window::StaApartment;
 
 pub fn render_frame(
@@ -97,6 +97,8 @@ pub struct PreparedSnapshot {
     dpi: u32,
     pub name_failures: usize,
     pub icon_failures: usize,
+    pub thumbnail_count: usize,
+    pub image_cache_hits: usize,
 }
 #[derive(Debug)]
 pub enum SnapshotError {
@@ -110,7 +112,8 @@ pub enum SnapshotError {
 
 /// Build an owned, apartment-independent presentation snapshot on a Shell
 /// MTA worker. Do not initialize a Shell provider on the renderer's STA.
-/// Individual failures fall back to raw names or previous icons. No partial
+/// Individual failures fall back to raw names or a missing image. No stale
+/// path-only image or partial
 /// batch is installed on cancellation, and no COM object crosses the queue.
 pub fn prepare_snapshot(
     provider: &ShellIconProvider,
@@ -127,6 +130,8 @@ pub fn prepare_snapshot(
     }
     let mut name_failures = 0;
     let mut icon_failures = 0;
+    let mut thumbnail_count = 0;
+    let mut image_cache_hits = 0;
     let folder_name = provider
         .display_name(&folder)
         .unwrap_or_else(|_| {
@@ -135,11 +140,14 @@ pub fn prepare_snapshot(
         })
         .to_string_lossy()
         .into_owned();
+    provider.retain_current(model.entries());
     let request = model.icon_request();
     let mut names = Vec::with_capacity(input.items);
     let mut icons = Vec::with_capacity(input.items);
-    let edge = (48 * input.dpi).div_ceil(96).min(512);
-    for ((path, _), entry) in request.entries().iter().zip(model.entries()) {
+    // The legacy model requests 128px sources for its 48 DIP cell. Keep
+    // that quality floor and scale upward for high DPI, bounded by 512.
+    let edge = (48 * input.dpi).div_ceil(96).clamp(128, 512);
+    for ((path, folder), entry) in request.entries().iter().zip(model.entries()) {
         if cancelled() {
             return Err(SnapshotError::Cancelled);
         }
@@ -158,8 +166,12 @@ pub fn prepare_snapshot(
         }
         icons.push(
             provider
-                .load_icon(path, edge)
-                .map(Some)
+                .load_item_image(path, *folder, edge)
+                .map(|(image, kind, cached)| {
+                    thumbnail_count += usize::from(kind == ImageKind::Thumbnail);
+                    image_cache_hits += usize::from(cached);
+                    Some(image)
+                })
                 .unwrap_or_else(|_| {
                     icon_failures += 1;
                     None
@@ -170,20 +182,13 @@ pub fn prepare_snapshot(
         return Err(SnapshotError::Cancelled);
     }
     let batch = request.finish(icons).map_err(SnapshotError::Icon)?;
-    if !model.apply_icons(batch) {
+    if !model.apply_visual_icons(batch) {
         return Err(SnapshotError::StaleFolder);
     }
     let bitmaps: Vec<_> = model
         .entries()
         .iter()
-        .map(|e| {
-            e.icon()
-                .map(|icon| {
-                    let (w, h) = icon.dimensions();
-                    BgraBitmap::new(w, h, icon.stride() as u32, icon.bytes().to_vec())
-                })
-                .transpose()
-        })
+        .map(|e| e.icon().map(BgraBitmap::from_icon).transpose())
         .collect::<Result<_, _>>()
         .map_err(SnapshotError::Raster)?;
     let dimensions = model
@@ -199,6 +204,8 @@ pub fn prepare_snapshot(
         dpi: input.dpi,
         name_failures,
         icon_failures,
+        thumbnail_count,
+        image_cache_hits,
     })
 }
 
@@ -290,6 +297,13 @@ mod tests {
             let snapshot = prepare_snapshot(&provider, &mut model, input(2), || false).unwrap();
             assert_eq!(snapshot.name_failures, 0);
             assert!(model.entries().iter().any(|entry| entry.icon().is_some()));
+            let shared = model.entries()[0].icon().unwrap().shared_bytes();
+            let reused = prepare_snapshot(&provider, &mut model, input(2), || false).unwrap();
+            assert_eq!(reused.image_cache_hits, 2);
+            assert!(std::sync::Arc::ptr_eq(
+                &shared,
+                &model.entries()[0].icon().unwrap().shared_bytes()
+            ));
             assert!(matches!(
                 prepare_snapshot(&provider, &mut model, input(2), || true),
                 Err(SnapshotError::Cancelled)

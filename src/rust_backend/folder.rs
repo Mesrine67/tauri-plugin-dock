@@ -18,11 +18,11 @@ use std::{
 
 const MAX_ICON_EDGE: u32 = 512;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct IconPixels {
     width: u32,
     height: u32,
-    bgra: Vec<u8>,
+    bgra: Arc<[u8]>,
 }
 
 impl IconPixels {
@@ -44,7 +44,7 @@ impl IconPixels {
         Ok(Self {
             width,
             height,
-            bgra: bgra.into_boxed_slice().into_vec(),
+            bgra: bgra.into_boxed_slice().into(),
         })
     }
 
@@ -58,6 +58,12 @@ impl IconPixels {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bgra
+    }
+
+    /// Share the immutable, already owned pixel allocation with the renderer.
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    pub(super) fn shared_bytes(&self) -> Arc<[u8]> {
+        Arc::clone(&self.bgra)
     }
 }
 
@@ -200,6 +206,17 @@ impl FolderModel {
     /// Stale batches are discarded by ownership; they never overwrite a new
     /// snapshot. Keep an existing icon if a particular new lookup failed.
     pub fn apply_icons(&mut self, batch: IconBatch) -> bool {
+        self.apply_batch(batch, true)
+    }
+
+    /// The live Shell snapshot must never fall back to a possibly replaced
+    /// path's prior image if its newly validated lookup fails.
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    pub(super) fn apply_visual_icons(&mut self, batch: IconBatch) -> bool {
+        self.apply_batch(batch, false)
+    }
+
+    fn apply_batch(&mut self, batch: IconBatch, retain_missing: bool) -> bool {
         if !Arc::ptr_eq(&self.owner, &batch.owner)
             || batch.generation != self.generation
             || batch.icons.len() != self.entries.len()
@@ -207,8 +224,8 @@ impl FolderModel {
             return false;
         }
         for (entry, icon) in self.entries.iter_mut().zip(batch.icons) {
-            if let Some(icon) = icon {
-                entry.icon = Some(icon);
+            if icon.is_some() || !retain_missing {
+                entry.icon = icon;
             }
         }
         true
@@ -510,6 +527,20 @@ mod tests {
         assert!(model.apply_icons(batch));
         assert_eq!(model.entries()[0].icon().unwrap().bytes()[0], 9);
         assert_eq!(model.entries()[1].icon().unwrap().bytes()[0], 7);
+    }
+
+    #[cfg(all(windows, feature = "rust-native-d2d"))]
+    #[test]
+    fn failed_new_visual_lookup_never_keeps_old_path_image() {
+        let fixture = Fixture::new();
+        fixture.file("file");
+        let mut model = FolderModel::default();
+        model.refresh(&fixture.0).unwrap();
+        let first = model.icon_request().finish(vec![Some(pixel(7))]).unwrap();
+        assert!(model.apply_visual_icons(first));
+        let next = model.icon_request().finish(vec![None]).unwrap();
+        assert!(model.apply_visual_icons(next));
+        assert!(model.entries()[0].icon().is_none());
     }
 
     #[test]

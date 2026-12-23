@@ -188,6 +188,7 @@ impl Session {
     fn fail_closed(&mut self) {
         self.selection.clear();
         self.actions = None;
+        self.provider.clear_cache();
         let _ = self
             .probe
             .set_visible(self.generation, false, NATIVE_TIMEOUT);
@@ -239,9 +240,13 @@ impl Session {
         });
         let mut changed = folder_changed;
         if folder_changed {
+            self.provider.clear_cache();
             self.watcher = None;
             self.model = FolderModel::default();
-            self.watcher = Some(FolderWatcher::open(&config.folder, StopSignal::new()?)?);
+            self.watcher = Some(FolderWatcher::open_visual(
+                &config.folder,
+                StopSignal::new()?,
+            )?);
         } else if let Some(watcher) = self.watcher.as_mut() {
             changed = match watcher.wait(Duration::ZERO)? {
                 WatchEvent::Timeout => false,
@@ -846,6 +851,22 @@ mod tests {
         };
         assert!(changed.rendered);
         assert_ne!(first.state.monitor, changed.state.monitor);
+        // Same name and item count, but changed contents must invalidate the
+        // image snapshot rather than wait for a create/rename/delete.
+        fs::write(folder.join("one.txt"), b"new in-place content").unwrap();
+        let start = Instant::now();
+        loop {
+            let r = tick(&coordinator, g, config.clone()).unwrap();
+            assert_eq!(r.items, 2);
+            if r.rendered {
+                break;
+            }
+            assert!(
+                start.elapsed() < NATIVE_TIMEOUT,
+                "content update not rendered"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         config.appearance.opacity_percent = 80;
         assert!(tick(&coordinator, g, config.clone()).unwrap().rendered);
         config.monitor_point = Some((first.state.bounds.left, first.state.bounds.top));

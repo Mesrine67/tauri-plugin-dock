@@ -3,8 +3,8 @@
 //! No window, presentation, GPU device, or compositor is created. This is a
 //! rendering qualification primitive, not the live Dock renderer.
 
-use super::{paint::DipRect, window::StaApartment};
-use std::fmt;
+use super::{folder::IconPixels, paint::DipRect, window::StaApartment};
+use std::{fmt, sync::Arc};
 use windows::{
     core::w,
     Win32::{
@@ -65,11 +65,33 @@ pub struct BgraBitmap {
     width: u32,
     height: u32,
     stride: u32,
-    pixels: Vec<u8>,
+    pixels: Arc<[u8]>,
 }
 
 impl BgraBitmap {
     pub fn new(width: u32, height: u32, stride: u32, pixels: Vec<u8>) -> Result<Self, RasterError> {
+        Self::validate(width, height, stride, &pixels)?;
+        Ok(Self {
+            width,
+            height,
+            stride,
+            pixels: pixels.into_boxed_slice().into(),
+        })
+    }
+
+    pub(super) fn from_icon(icon: &IconPixels) -> Result<Self, RasterError> {
+        let (width, height) = icon.dimensions();
+        let stride = icon.stride() as u32;
+        Self::validate(width, height, stride, icon.bytes())?;
+        Ok(Self {
+            width,
+            height,
+            stride,
+            pixels: icon.shared_bytes(),
+        })
+    }
+
+    fn validate(width: u32, height: u32, stride: u32, pixels: &[u8]) -> Result<(), RasterError> {
         if width == 0 || height == 0 || width > MAX_ICON_EDGE || height > MAX_ICON_EDGE {
             return Err(RasterError::Invalid("invalid bitmap dimensions"));
         }
@@ -88,12 +110,7 @@ impl BgraBitmap {
         }) {
             return Err(RasterError::Invalid("bitmap is not premultiplied BGRA"));
         }
-        Ok(Self {
-            width,
-            height,
-            stride,
-            pixels,
-        })
+        Ok(())
     }
 }
 
