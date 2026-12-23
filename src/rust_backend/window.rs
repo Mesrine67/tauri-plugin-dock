@@ -1,7 +1,9 @@
 //! Experimental owner-thread Win32/COM primitives for a private window.
 //! No process DPI changes, host/foreign HWND control or input hooks.
-use super::layout::{place_extent, Rect};
-use std::cell::Cell;
+use super::input::{InputEvent, InputQueue, Viewport, ViewportReceipt};
+use super::layout::{place_extent, Layout, Rect};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -13,9 +15,9 @@ use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
-        MonitorFromPoint, MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
-        MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        MonitorFromPoint, MonitorFromWindow, ScreenToClient, SelectObject, AC_SRC_ALPHA,
+        AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+        HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     },
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
@@ -27,14 +29,16 @@ use windows_sys::Win32::{
             GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         },
+        Input::KeyboardAndMouse::{TrackMouseEvent, TME_CANCEL, TME_LEAVE, TRACKMOUSEEVENT},
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetForegroundWindow,
             GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
             RegisterClassW, SetWindowLongPtrW, SetWindowPos, UnregisterClassW, UpdateLayeredWindow,
             GWLP_USERDATA, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, ULW_ALPHA, WM_CLOSE,
-            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_SETTINGCHANGE, WNDCLASSW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, ULW_ALPHA, WM_CANCELMODE,
+            WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTINGCHANGE,
+            WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -149,6 +153,8 @@ pub struct WindowState {
 }
 
 static NEXT_CLASS: AtomicU64 = AtomicU64::new(1);
+// WM_MOUSELEAVE (winuser.h): windows-sys places this single constant in UI_Controls.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const QUIET_POSITION: u32 = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -171,6 +177,68 @@ fn monitor_work_area(monitor: HMONITOR) -> io::Result<ScreenRect> {
     ScreenRect::from_win32(info.rcWork)
 }
 
+#[derive(Default)]
+struct InputSink {
+    pending: RefCell<InputQueue>,
+    tracking: Cell<bool>,
+}
+impl InputSink {
+    fn push(&self, event: InputEvent) {
+        if let Ok(mut queue) = self.pending.try_borrow_mut() {
+            queue.push(event);
+        }
+    }
+    fn clear(&self) {
+        if let Ok(mut queue) = self.pending.try_borrow_mut() {
+            queue.clear();
+        }
+    }
+}
+thread_local! {
+    // Owner-thread map contains only HWNDs created by this private class.
+    // No raw Rust pointers or user payload in Win32 messages.
+    static INPUT_SINKS: RefCell<HashMap<usize,Rc<InputSink>>> = RefCell::new(HashMap::new());
+}
+fn input_sink(hwnd: HWND) -> Option<Rc<InputSink>> {
+    INPUT_SINKS
+        .try_with(|map| map.try_borrow().ok()?.get(&(hwnd as usize)).cloned())
+        .ok()
+        .flatten()
+}
+fn signed_pair(value: LPARAM) -> (i32, i32) {
+    let v = value as u32;
+    (
+        i32::from(v as u16 as i16),
+        i32::from((v >> 16) as u16 as i16),
+    )
+}
+fn track_leave(hwnd: HWND, sink: &InputSink) {
+    if sink.tracking.get() {
+        return;
+    }
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    sink.tracking
+        .set(unsafe { TrackMouseEvent(&mut track) } != 0);
+}
+
+fn stop_tracking(hwnd: HWND, sink: &InputSink) {
+    if !sink.tracking.replace(false) {
+        return;
+    }
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_CANCEL | TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    unsafe { TrackMouseEvent(&mut track) };
+}
+
 /// Initially hidden, non-activating top-level window and its private registered class.
 /// Its HWND is never exposed. The owned STA guard outlives window teardown;
 /// the thread-local marker prevents moving/sharing ownership across threads.
@@ -181,6 +249,8 @@ pub struct OwnedHiddenWindow {
     owner_thread: u32,
     window_id: u64,
     surface: Cell<Option<MonitorTicket>>,
+    input: Rc<InputSink>,
+    viewport: RefCell<Viewport>,
     _apartment: StaApartment,
     _dpi: Option<PerMonitorDpi>,
     _thread_local: PhantomData<Rc<()>>,
@@ -231,6 +301,8 @@ impl OwnedHiddenWindow {
             owner_thread,
             window_id: id,
             surface: Cell::new(None),
+            input: Rc::new(InputSink::default()),
+            viewport: RefCell::new(Viewport::default()),
             _apartment: apartment,
             _dpi: dpi,
             _thread_local: PhantomData,
@@ -258,6 +330,10 @@ impl OwnedHiddenWindow {
             // Capture the error before Drop unregisters the class.
             return Err(io::Error::last_os_error());
         }
+        INPUT_SINKS.with(|map| {
+            map.borrow_mut()
+                .insert(window.hwnd as usize, Rc::clone(&window.input))
+        });
         Ok(window)
     }
 
@@ -305,6 +381,8 @@ impl OwnedHiddenWindow {
         }
         // An arbitrary hidden test raster must never be shown.
         self.surface.set(None);
+        self.input.clear();
+        self.viewport.borrow_mut().invalidate();
         self.present_bgra(width, height, pixels, None)
     }
 
@@ -414,6 +492,7 @@ impl OwnedHiddenWindow {
         }
         self.set_visible(false)?;
         self.surface.set(None);
+        self.viewport.borrow_mut().invalidate();
         unsafe { bump_revision(self.hwnd) };
         let monitor = match point {
             Some((x, y)) => unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) },
@@ -469,6 +548,8 @@ impl OwnedHiddenWindow {
         )
         .map_err(invalid)?;
         self.surface.set(None);
+        self.input.clear();
+        self.viewport.borrow_mut().invalidate();
         if let Err(error) = self
             .present_bgra(width, height, pixels, Some(POINT { x, y }))
             .and_then(|_| self.validate_ticket(ticket))
@@ -478,6 +559,44 @@ impl OwnedHiddenWindow {
         }
         self.surface.set(Some(ticket));
         Ok(())
+    }
+
+    /// Install hit regions only after a successful monitor-aware presentation.
+    /// Input accumulated during a replacement frame cannot click through.
+    pub fn bind_input_layout(
+        &self,
+        ticket: MonitorTicket,
+        layout: Layout,
+        rendered_hover: Option<usize>,
+    ) -> io::Result<()> {
+        self.validate_ticket(ticket)?;
+        let state = self.state()?;
+        if !state.surface_ready
+            || state.bounds.extent() != (layout.width as u32, layout.height as u32)
+        {
+            return Err(invalid("input layout does not match presented frame"));
+        }
+        self.input.clear();
+        self.viewport
+            .borrow_mut()
+            .install(layout, rendered_hover)
+            .map_err(invalid)
+    }
+
+    /// Returns only bounded index/viewport receipts for the currently visible
+    /// valid frame. No Shell operation or input hook; no activation side effect.
+    pub fn poll_input(&self) -> io::Result<Option<ViewportReceipt>> {
+        let state = self.state()?;
+        if !state.surface_ready || !state.visible {
+            self.input.clear();
+            self.viewport.borrow_mut().reset();
+            return Ok(None);
+        }
+        let result = self
+            .viewport
+            .borrow_mut()
+            .drain(&mut self.input.pending.borrow_mut());
+        Ok(result)
     }
 
     /// A snapshot reports actual HWND visibility, not merely a requested flag.
@@ -525,6 +644,11 @@ impl OwnedHiddenWindow {
                 }
                 return Err(invalid("no valid surface for this monitor"));
             }
+        }
+        if !visible {
+            stop_tracking(self.hwnd, &self.input);
+            self.input.clear();
+            self.viewport.borrow_mut().reset();
         }
         let flags = QUIET_POSITION
             | SWP_NOMOVE
@@ -657,6 +781,7 @@ impl Drop for OwnedHiddenWindow {
         // In safe Rust destruction runs only on the creating thread; if the
         // HWND no longer identifies our private class we never act on it.
         debug_assert_eq!(self.owner_thread, unsafe { GetCurrentThreadId() });
+        let _ = INPUT_SINKS.try_with(|map| map.borrow_mut().remove(&(self.hwnd as usize)));
         if self.owns_window() {
             unsafe { DestroyWindow(self.hwnd) };
         }
@@ -685,7 +810,52 @@ unsafe extern "system" fn hidden_window_proc(
     if message == WM_MOUSEACTIVATE {
         return MA_NOACTIVATE as LRESULT;
     }
+    if let Some(sink) = input_sink(hwnd) {
+        match message {
+            WM_MOUSEMOVE => {
+                let (x, y) = signed_pair(lparam);
+                sink.push(InputEvent::Move(x, y));
+                track_leave(hwnd, &sink);
+                return 0;
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                let (x, y) = signed_pair(lparam);
+                sink.push(if message == WM_LBUTTONDOWN {
+                    InputEvent::Down(x, y)
+                } else {
+                    InputEvent::Up(x, y)
+                });
+                track_leave(hwnd, &sink);
+                return 0;
+            }
+            WM_MOUSELEAVE | WM_CANCELMODE | WM_CAPTURECHANGED => {
+                if message == WM_MOUSELEAVE {
+                    sink.tracking.set(false);
+                }
+                sink.push(InputEvent::Leave);
+                return 0;
+            }
+            WM_MOUSEWHEEL => {
+                let (x, y) = signed_pair(lparam);
+                let mut point = POINT { x, y };
+                if unsafe { ScreenToClient(hwnd, &mut point) } != 0 {
+                    sink.push(InputEvent::Wheel {
+                        x: point.x,
+                        y: point.y,
+                        delta: (wparam >> 16) as u16 as i16,
+                    });
+                }
+                return 0;
+            }
+            _ => {}
+        }
+    }
     if matches!(message, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE) {
+        if let Some(sink) = input_sink(hwnd) {
+            stop_tracking(hwnd, &sink);
+            sink.clear();
+        }
+
         // This is our private window. Do not retain or dereference the suggested
         // RECT; hide now and let a fresh monitor-aware raster choose its size.
         unsafe {
@@ -964,6 +1134,92 @@ mod tests {
             unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), previous) },
             0
         );
+    }
+
+    #[test]
+    fn actual_private_hwnd_input_produces_viewport_receipts_only() {
+        use super::super::layout::{compute, LayoutInput};
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        let window =
+            OwnedHiddenWindow::create_per_monitor(StaApartment::initialize().unwrap()).unwrap();
+        let ticket = window.prepare_monitor(None).unwrap();
+        let (work_width, work_height) = ticket.metrics.work_area.extent();
+        let input = LayoutInput {
+            items: 10,
+            columns: 2,
+            rows: 1,
+            padding: 20,
+            header: false,
+            scroll_row: 0,
+            dpi: ticket.metrics.dpi.get(),
+            work_width,
+            work_height,
+        };
+        let layout = compute(input).unwrap();
+        let cell = layout.cells[0];
+        let (x, y) = (cell.left + 1, cell.top + 1);
+        let pack = |x: i32, y: i32| (u32::from(x as u16) | (u32::from(y as u16) << 16)) as LPARAM;
+        let (width, height) = (layout.width as u32, layout.height as u32);
+        window
+            .present_monitor_bgra(
+                ticket,
+                (0, 0),
+                width,
+                height,
+                &vec![0; (width * height * 4) as usize],
+            )
+            .unwrap();
+        window.bind_input_layout(ticket, layout, None).unwrap();
+        assert!(window.poll_input().unwrap().is_none());
+        window.set_visible(true).unwrap();
+        unsafe {
+            SendMessageW(window.hwnd, WM_MOUSEMOVE, 0, pack(x, y));
+            SendMessageW(window.hwnd, WM_LBUTTONDOWN, 0, pack(x, y));
+            SendMessageW(window.hwnd, WM_LBUTTONUP, 0, pack(x, y));
+        }
+        let a = window.poll_input().unwrap().unwrap();
+        assert_eq!((a.hover, a.clicked), (Some(0), Some(0)));
+        assert!(!window.state().unwrap().foreground);
+        let mut screen = POINT { x, y };
+        assert_ne!(unsafe { ClientToScreen(window.hwnd, &mut screen) }, 0);
+        unsafe {
+            SendMessageW(
+                window.hwnd,
+                WM_MOUSEWHEEL,
+                (u32::from((-120i16) as u16) << 16) as WPARAM,
+                pack(screen.x, screen.y),
+            );
+            SendMessageW(window.hwnd, WM_LBUTTONDOWN, 0, pack(x, y));
+            SendMessageW(window.hwnd, WM_LBUTTONUP, 0, pack(x, y));
+        }
+        let b = window.poll_input().unwrap().unwrap();
+        assert_eq!((b.scroll_row, b.hover, b.clicked), (1, None, None));
+        let next = compute(LayoutInput {
+            scroll_row: 1,
+            ..input
+        })
+        .unwrap();
+        window
+            .present_monitor_bgra(
+                ticket,
+                (0, 0),
+                width,
+                height,
+                &vec![0; (width * height * 4) as usize],
+            )
+            .unwrap();
+        window.bind_input_layout(ticket, next, None).unwrap();
+        unsafe {
+            SendMessageW(window.hwnd, WM_LBUTTONDOWN, 0, pack(x, y));
+            SendMessageW(window.hwnd, WM_LBUTTONUP, 0, pack(x, y));
+        }
+        let c = window.poll_input().unwrap().unwrap();
+        assert_ne!(c.frame, a.frame);
+        assert_eq!(c.clicked, Some(2));
+        unsafe { SendMessageW(window.hwnd, WM_MOUSELEAVE, 0, 0) };
+        assert_eq!(window.poll_input().unwrap().unwrap().hover, None);
+        window.set_visible(false).unwrap();
+        assert!(window.poll_input().unwrap().is_none());
     }
 
     #[test]

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Experimental native worker on its own per-monitor-aware, non-activating STA.
+use super::input::ViewportReceipt;
 use super::window::{MonitorTicket, OwnedHiddenWindow, StaApartment, WindowMetrics, WindowState};
 use super::worker::{Worker, WorkerError};
 #[cfg(feature = "rust-native-d2d")]
 use super::{
-    layout::LayoutInput,
+    layout::{compute, LayoutInput},
     paint::Appearance,
     render_probe::{render_prepared, PreparedSnapshot, SnapshotError},
 };
@@ -35,6 +36,10 @@ impl From<WorkerError> for ProbeError {
 enum Request {
     Metrics(SyncSender<io::Result<WindowMetrics>>),
     Window(WindowRequest),
+    PollInput {
+        cancelled: Arc<AtomicBool>,
+        reply: SyncSender<io::Result<Option<ViewportReceipt>>>,
+    },
     #[cfg(feature = "rust-native-d2d")]
     Render(Box<RenderRequest>),
 }
@@ -186,6 +191,14 @@ impl HiddenWindowProbe {
                             let _ = window.set_visible(false);
                         }
                     }
+                    Request::PollInput { cancelled, reply } => {
+                        if !stop.is_requested() && !cancelled.load(Ordering::Acquire) {
+                            let result = window.poll_input();
+                            if !cancelled.load(Ordering::Acquire) {
+                                let _ = reply.try_send(result);
+                            }
+                        }
+                    }
                     #[cfg(feature = "rust-native-d2d")]
                     Request::Render(request) => {
                         let cancelled =
@@ -218,6 +231,15 @@ impl HiddenWindowProbe {
                                         &raster.pixels,
                                     )
                                     .map_err(ProbeError::Present)?;
+                                let layout = compute(request.input).map_err(|why| {
+                                    ProbeError::Render(SnapshotError::Layout(why))
+                                })?;
+                                if let Err(error) =
+                                    window.bind_input_layout(target.monitor, layout, request.hover)
+                                {
+                                    let _ = window.set_visible(false);
+                                    return Err(ProbeError::Window(error));
+                                }
                             } else {
                                 window
                                     .present_hidden_bgra(
@@ -314,6 +336,34 @@ impl HiddenWindowProbe {
     }
     pub fn state(&self, generation: u64, timeout: Duration) -> Result<WindowState, ProbeError> {
         self.window_command(generation, WindowAction::State, timeout)
+    }
+
+    /// Consume owner-window input for the currently visible rendered viewport.
+    /// Returned item indices are not commands and must be revalidated against
+    /// the same worker generation/viewport frame before any future action.
+    pub fn poll_input(
+        &self,
+        generation: u64,
+        timeout: Duration,
+    ) -> Result<Option<ViewportReceipt>, ProbeError> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.worker.try_send(
+            generation,
+            Request::PollInput {
+                cancelled: Arc::clone(&cancelled),
+                reply,
+            },
+        )?;
+        match receiver.recv_timeout(timeout) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(ProbeError::Window(error)),
+            Err(RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::Release);
+                Err(WorkerError::Timeout.into())
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(ProbeError::ReplyDisconnected),
+        }
     }
 
     /// Submit an owned Shell snapshot to the same STA that owns the hidden
@@ -577,6 +627,11 @@ mod tests {
         assert_eq!(current, receipt);
         let state = probe.state(first, t).unwrap();
         assert!(!state.visible && !state.foreground && state.surface_ready);
+        assert!(probe.poll_input(first, t).unwrap().is_none());
+        assert!(matches!(
+            probe.poll_input(first + 1, t),
+            Err(ProbeError::Worker(WorkerError::StaleGeneration))
+        ));
         assert_eq!(state.bounds.extent(), (receipt.width, receipt.height));
         assert_eq!(
             (state.bounds.right, state.bounds.bottom),

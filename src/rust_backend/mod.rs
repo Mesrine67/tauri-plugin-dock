@@ -4,6 +4,7 @@ pub mod d2d;
 pub mod folder;
 #[cfg(all(windows, feature = "rust-native-window"))]
 pub mod folder_worker;
+pub mod input;
 pub mod layout;
 pub mod lifecycle;
 #[cfg(all(windows, feature = "rust-native-window"))]
