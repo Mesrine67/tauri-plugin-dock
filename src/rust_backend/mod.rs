@@ -11,6 +11,8 @@ pub mod lifecycle;
 pub mod native_probe;
 pub mod paint;
 #[cfg(all(windows, feature = "rust-native-d2d"))]
+pub mod refresh;
+#[cfg(all(windows, feature = "rust-native-d2d"))]
 pub mod render_probe;
 #[cfg(all(windows, feature = "rust-native-d2d"))]
 pub mod shell_icon;

@@ -39,7 +39,7 @@ pub enum Backdrop {
     Acrylic,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Appearance {
     pub show_folder_name: bool,
     pub show_item_count: bool,
